@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "highwayguard-ai"
+version = "0.1.0"
+description = "HighwayGuard AI — Highway Forward Collision Warning and traffic monitoring from moving dashcam video"
+readme = "README.md"
+requires-python = ">=3.10,<3.12"
+dependencies = [
+    "ultralytics>=8.3.0",
+    "supervision>=0.25.0",
+    "opencv-python>=4.9.0,<4.12",
+    "numpy>=1.26.0,<2.3",
+    "torch>=2.1.0",
+    "lap>=0.5.12",
+    "streamlit>=1.35.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "tomli>=2.0.0; python_version < '3.11'",
+]
+
+[project.scripts]
+highwayguard = "src.core.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"
