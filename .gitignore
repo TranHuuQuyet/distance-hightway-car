@@ -1,0 +1,55 @@
+# OS
+.DS_Store
+Thumbs.db
+
+# Dependencies & Build artifacts
+node_modules/
+dist/
+build/
+
+# Environment files
+.env
+.env*.local
+
+# Logs
+*.log
+
+# AI Agent Skills, Specs & IDE Adapters
+.agents/
+.specify/
+AGENTS.md
+.cursor/
+.clinerules
+.windsurfrules
+CLAUDE.md
+.github/copilot-instructions.md
+
+# Python & Virtual Environments
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# AI Weights, Datasets, Videos & Runtime Outputs
+*.pt
+*.pth
+*.onnx
+*.engine
+*.trt
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.db
+*.sqlite
+*.sqlite3
+data/
+datasets/
+outputs/
+snapshots/
+runs/
