@@ -1,4 +1,4 @@
-"""Standalone CLI entry point for HighwayGuard AI Week 1 core pipeline."""
+"""Standalone CLI entry point for HighwayGuard AI core vision and kinematics pipeline."""
 
 from __future__ import annotations
 
@@ -109,7 +109,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"| avg_fps={summary.avg_fps:.2f} "
         f"| avg_infer_ms={summary.avg_inference_ms:.2f} "
         f"| unique_tracks={summary.unique_track_ids} "
-        f"| lead_frames={summary.frames_with_lead_vehicle}"
+        f"| lead_frames={summary.frames_with_lead_vehicle} "
+        f"| warning_frames={summary.warning_frames} "
+        f"| danger_frames={summary.danger_frames} "
+        f"| alerts={summary.alert_events_count}"
     )
     if summary.output_path is not None:
         print(f"Annotated video saved to: {summary.output_path}")

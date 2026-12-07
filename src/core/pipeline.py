@@ -10,14 +10,19 @@ from typing import Optional, Union
 import cv2
 import numpy as np
 
+from src.core.alerts import CollisionAlertEngine
 from src.core.config import PipelineConfig
 from src.core.detector import YoloBotSortDetector
+from src.core.distance import PinholeDistanceEstimator
 from src.core.models import (
+    AlertLevel,
     DetectorProtocol,
     FrameAnalysisResult,
+    TrackedVehicle,
     VideoRunSummary,
 )
 from src.core.roi import RoiTargetAnalyzer
+from src.core.smoothing import DistanceSmoother
 from src.core.video_io import (
     VideoReader,
     VideoWriter,
@@ -48,6 +53,16 @@ class HighwayPipeline:
         self._visualizer = FrameVisualizer(
             roi_polygon=self._roi_analyzer.polygon_points,
             region_split_ratios=config.region_split_ratios,
+        )
+        self._distance_estimator = PinholeDistanceEstimator(camera=config.camera)
+        self._smoother = DistanceSmoother(
+            mode=config.smoother_mode,
+            ema_alpha=config.ema_alpha,
+            max_stale_frames=config.max_stale_frames,
+        )
+        self._alert_engine = CollisionAlertEngine(
+            thresholds=config.alert_thresholds,
+            window_size=config.alert_thresholds.window_size,
         )
 
     @property
@@ -102,9 +117,66 @@ class HighwayPipeline:
     ) -> FrameAnalysisResult:
         start_time = time.perf_counter()
         raw_vehicles = self._detector.detect_and_track(resized_bgr)
-        updated_vehicles, lead_vehicle, density = self._roi_analyzer.analyze(raw_vehicles)
-        elapsed_sec = max(time.perf_counter() - start_time, 1e-6)
+        roi_vehicles, lead_vehicle, density = self._roi_analyzer.analyze(raw_vehicles)
 
+        vehicles_with_dist: list[TrackedVehicle] = []
+        updated_lead: Optional[TrackedVehicle] = None
+        raw_lead_d: Optional[float] = None
+        smoothed_lead_d: Optional[float] = None
+        lead_vel: float = 0.0
+        smoothed_cache: dict[int, tuple[float, float]] = {}
+
+        for vehicle in roi_vehicles:
+            raw_dist_m = self._distance_estimator.estimate(
+                vehicle,
+                frame_width=self._config.target_width,
+                frame_height=self._config.target_height,
+            )
+            smoothed_dist_m: Optional[float] = None
+            vel_mps: float = 0.0
+            if raw_dist_m is not None:
+                if vehicle.track_id not in smoothed_cache:
+                    smoothed_cache[vehicle.track_id] = self._smoother.update(
+                        vehicle.track_id,
+                        raw_dist_m,
+                        timestamp_sec,
+                        frame_index=frame_index,
+                    )
+                smoothed_dist_m, vel_mps = smoothed_cache[vehicle.track_id]
+
+            enriched = TrackedVehicle(
+                track_id=vehicle.track_id,
+                vehicle_class=vehicle.vehicle_class,
+                confidence=vehicle.confidence,
+                bbox=vehicle.bbox,
+                in_roi=vehicle.in_roi,
+                is_lead=vehicle.is_lead,
+                distance_m=smoothed_dist_m,
+            )
+            vehicles_with_dist.append(enriched)
+            if enriched.is_lead:
+                updated_lead = enriched
+                raw_lead_d = raw_dist_m
+                smoothed_lead_d = smoothed_dist_m
+                lead_vel = vel_mps
+
+        if updated_lead is not None and smoothed_lead_d is not None and raw_lead_d is not None:
+            lead_kinematics, alert_event = self._alert_engine.evaluate(
+                updated_lead,
+                timestamp_sec,
+                frame_index,
+                raw_distance_m=raw_lead_d,
+                smoothed_distance_m=smoothed_lead_d,
+                velocity_mps=lead_vel,
+            )
+        else:
+            lead_kinematics, alert_event = self._alert_engine.evaluate(
+                None,
+                timestamp_sec,
+                frame_index,
+            )
+
+        elapsed_sec = max(time.perf_counter() - start_time, 1e-6)
         inference_ms = elapsed_sec * 1000.0
         fps = 1.0 / elapsed_sec
 
@@ -113,11 +185,13 @@ class HighwayPipeline:
             timestamp_sec=timestamp_sec,
             frame_width=self._config.target_width,
             frame_height=self._config.target_height,
-            vehicles=updated_vehicles,
-            lead_vehicle=lead_vehicle,
+            vehicles=tuple(vehicles_with_dist),
+            lead_vehicle=updated_lead,
             density=density,
             inference_ms=inference_ms,
             fps=fps,
+            lead_kinematics=lead_kinematics,
+            alert_event=alert_event,
         )
 
     def process_frame(
@@ -171,6 +245,9 @@ class HighwayPipeline:
         total_inference_ms = 0.0
         seen_track_ids: set[int] = set()
         frames_with_lead = 0
+        warning_frames = 0
+        danger_frames = 0
+        alert_events_count = 0
         out_path_str = str(validated_out) if validated_out is not None else None
         window_opened = False
         saw_visible_prop = False
@@ -183,6 +260,8 @@ class HighwayPipeline:
                 reset_fn = getattr(self._detector, "reset", None)
                 if callable(reset_fn):
                     reset_fn()
+                self._smoother.reset()
+                self._alert_engine.reset()
                 if validated_out is not None:
                     writer = VideoWriter(
                         output_path=validated_out,
@@ -210,6 +289,13 @@ class HighwayPipeline:
                     total_inference_ms += result.inference_ms
                     if result.lead_vehicle is not None:
                         frames_with_lead += 1
+                    if result.lead_kinematics is not None:
+                        if result.lead_kinematics.alert_level == AlertLevel.WARNING:
+                            warning_frames += 1
+                        elif result.lead_kinematics.alert_level == AlertLevel.DANGER:
+                            danger_frames += 1
+                    if result.alert_event is not None:
+                        alert_events_count += 1
                     for vehicle in result.vehicles:
                         seen_track_ids.add(vehicle.track_id)
 
@@ -251,4 +337,7 @@ class HighwayPipeline:
             avg_inference_ms=avg_inference_ms,
             unique_track_ids=len(seen_track_ids),
             frames_with_lead_vehicle=frames_with_lead,
+            warning_frames=warning_frames,
+            danger_frames=danger_frames,
+            alert_events_count=alert_events_count,
         )

@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
-from typing import Optional, Sequence
+from types import MappingProxyType
+from typing import Mapping, Optional, Sequence
+
+from src.core.models import PinholeMode, SmootherMode, VehicleClass, VehicleDimensions
 
 VALID_DEVICES: tuple[str, ...] = ("auto", "cuda", "mps", "cpu")
 RESOLVED_DEVICES: tuple[str, ...] = ("cuda", "mps", "cpu")
+
+DEFAULT_VEHICLE_DIMENSIONS: Mapping[VehicleClass, VehicleDimensions] = MappingProxyType(
+    {
+        VehicleClass.CAR: VehicleDimensions(height_m=1.50, width_m=1.80),
+        VehicleClass.MOTORCYCLE: VehicleDimensions(height_m=1.10, width_m=0.80),
+        VehicleClass.BUS: VehicleDimensions(height_m=3.10, width_m=2.50),
+        VehicleClass.TRUCK: VehicleDimensions(height_m=3.30, width_m=2.50),
+    }
+)
 
 
 class ConfigValidationError(ValueError):
@@ -190,8 +202,82 @@ def resolve_device(
 
 
 @dataclass(frozen=True)
+class CameraConfig:
+    """Camera optical parameters for Pinhole distance estimation."""
+
+    focal_length_px: Optional[float] = None
+    fov_deg: float = 70.0
+    pinhole_mode: PinholeMode = PinholeMode.HEIGHT
+
+    def __post_init__(self) -> None:
+        if self.focal_length_px is not None:
+            f_px = _require_finite_float(self.focal_length_px, "focal_length_px")
+            if f_px <= 0.0:
+                raise ConfigValidationError(f"focal_length_px must be > 0, got {f_px}.")
+            object.__setattr__(self, "focal_length_px", f_px)
+
+        fov = _require_finite_float(self.fov_deg, "fov_deg")
+        if not (0.1 <= fov <= 179.9):
+            raise ConfigValidationError(f"fov_deg must be in [0.1, 179.9], got {fov}.")
+        object.__setattr__(self, "fov_deg", fov)
+
+        if not isinstance(self.pinhole_mode, PinholeMode):
+            raise ConfigValidationError(
+                f"pinhole_mode must be a PinholeMode enum, got {self.pinhole_mode!r}."
+            )
+
+
+@dataclass(frozen=True)
+class AlertThresholds:
+    """Distance, TTC, hysteresis, sliding window, and cooldown thresholds for collision warning."""
+
+    warning_distance_m: float = 25.0
+    danger_distance_m: float = 12.0
+    warning_ttc_sec: float = 4.0
+    danger_ttc_sec: float = 2.2
+    min_closing_speed_mps: float = 0.5
+    debounce_frames: int = 3
+    cooldown_sec: float = 4.0
+    window_size: int = 5
+
+    def __post_init__(self) -> None:
+        w_dist = _require_finite_float(self.warning_distance_m, "warning_distance_m")
+        d_dist = _require_finite_float(self.danger_distance_m, "danger_distance_m")
+        if not (0.0 < d_dist < w_dist):
+            raise ConfigValidationError(
+                f"Distance thresholds must satisfy 0 < danger ({d_dist}) < warning ({w_dist})."
+            )
+        object.__setattr__(self, "warning_distance_m", w_dist)
+        object.__setattr__(self, "danger_distance_m", d_dist)
+
+        w_ttc = _require_finite_float(self.warning_ttc_sec, "warning_ttc_sec")
+        d_ttc = _require_finite_float(self.danger_ttc_sec, "danger_ttc_sec")
+        if not (0.0 < d_ttc < w_ttc):
+            raise ConfigValidationError(
+                f"TTC thresholds must satisfy 0 < danger ({d_ttc}) < warning ({w_ttc})."
+            )
+        object.__setattr__(self, "warning_ttc_sec", w_ttc)
+        object.__setattr__(self, "danger_ttc_sec", d_ttc)
+
+        min_v = _require_finite_float(self.min_closing_speed_mps, "min_closing_speed_mps")
+        if min_v < 0.0:
+            raise ConfigValidationError(f"min_closing_speed_mps must be >= 0, got {min_v}.")
+        object.__setattr__(self, "min_closing_speed_mps", min_v)
+
+        _require_positive_int(self.debounce_frames, "debounce_frames")
+
+        cooldown = _require_finite_float(self.cooldown_sec, "cooldown_sec")
+        if cooldown < 0.0:
+            raise ConfigValidationError(f"cooldown_sec must be >= 0, got {cooldown}.")
+        object.__setattr__(self, "cooldown_sec", cooldown)
+
+        if isinstance(self.window_size, bool) or not isinstance(self.window_size, int) or self.window_size < 2:
+            raise ConfigValidationError(f"window_size must be an integer >= 2, got {self.window_size!r}.")
+
+
+@dataclass(frozen=True)
 class PipelineConfig:
-    """Validated configuration parameters for detection, tracking, ROI, and resizing."""
+    """Validated configuration parameters for detection, tracking, ROI, kinematics, and resizing."""
 
     model_path: str = "yolo11s.pt"
     tracker_config: str = "botsort.yaml"
@@ -210,6 +296,11 @@ class PipelineConfig:
     )
     # Horizontal split boundaries (normalized x) for Left | Center | Right density
     region_split_ratios: tuple[float, float] = (0.33, 0.67)
+    camera: CameraConfig = field(default_factory=CameraConfig)
+    smoother_mode: SmootherMode = SmootherMode.KALMAN
+    ema_alpha: float = 0.35
+    max_stale_frames: int = 30
+    alert_thresholds: AlertThresholds = field(default_factory=AlertThresholds)
 
     def __post_init__(self) -> None:
         if not isinstance(self.model_path, str) or not self.model_path.strip():
@@ -250,3 +341,18 @@ class PipelineConfig:
             "region_split_ratios",
             validate_region_split_ratios(self.region_split_ratios),
         )
+
+        if not isinstance(self.camera, CameraConfig):
+            raise ConfigValidationError("camera must be a CameraConfig instance.")
+        if not isinstance(self.smoother_mode, SmootherMode):
+            raise ConfigValidationError(
+                f"smoother_mode must be a SmootherMode enum, got {self.smoother_mode!r}."
+            )
+        alpha = _require_finite_float(self.ema_alpha, "ema_alpha")
+        if not (0.0 < alpha <= 1.0):
+            raise ConfigValidationError(f"ema_alpha must be in (0.0, 1.0], got {alpha}.")
+        object.__setattr__(self, "ema_alpha", alpha)
+
+        _require_positive_int(self.max_stale_frames, "max_stale_frames")
+        if not isinstance(self.alert_thresholds, AlertThresholds):
+            raise ConfigValidationError("alert_thresholds must be an AlertThresholds instance.")

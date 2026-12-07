@@ -9,7 +9,13 @@ import numpy as np
 import supervision as sv
 
 from src.core.config import ConfigValidationError, validate_region_split_ratios
-from src.core.models import COCO_VEHICLE_CLASSES, FrameAnalysisResult, TrackedVehicle, VehicleClass
+from src.core.models import (
+    COCO_VEHICLE_CLASSES,
+    AlertLevel,
+    FrameAnalysisResult,
+    TrackedVehicle,
+    VehicleClass,
+)
 from src.core.video_io import VideoIOError, validate_bgr_frame
 
 _COLOR_OUTSIDE_ROI = sv.Color.from_hex("#38BDF8")  # Sky blue
@@ -141,7 +147,10 @@ class FrameVisualizer:
             return canvas
         detections = _vehicles_to_detections(vehicles)
         labels = [
-            f"{prefix}#{v.track_id} {v.vehicle_class.value} {v.confidence:.2f}".strip()
+            (
+                f"{prefix}#{v.track_id} {v.vehicle_class.value} {v.confidence:.2f}"
+                + (f" {v.distance_m:.1f}m" if v.distance_m is not None else "")
+            ).strip()
             for v in vehicles
         ]
         annotated = box_annotator.annotate(scene=canvas, detections=detections)
@@ -157,15 +166,32 @@ class FrameVisualizer:
         if width < 60 or height < 45:
             return
 
-        lead_text = (
-            f"#{result.lead_vehicle.track_id} {result.lead_vehicle.vehicle_class.value}"
-            if result.lead_vehicle is not None
-            else "None"
-        )
+        if result.lead_kinematics is not None:
+            kin = result.lead_kinematics
+            ttc_str = f"{kin.ttc_sec:.1f}s" if kin.ttc_sec is not None else "INF"
+            kin_line = (
+                f"Lead #{kin.track_id} {kin.alert_level.value} | d={kin.smoothed_distance_m:.1f}m "
+                f"v={kin.relative_velocity_mps:+.1f}m/s TTC={ttc_str}"
+            )
+            if kin.alert_level == AlertLevel.DANGER:
+                status_color = (68, 68, 239)   # Red in BGR
+            elif kin.alert_level == AlertLevel.WARNING:
+                status_color = (21, 204, 250)  # Amber in BGR
+            else:
+                status_color = (94, 197, 34)   # Green in BGR
+        else:
+            lead_text = (
+                f"#{result.lead_vehicle.track_id} {result.lead_vehicle.vehicle_class.value}"
+                if result.lead_vehicle is not None
+                else "None"
+            )
+            kin_line = f"Lead Target: {lead_text} | Status: SAFE"
+            status_color = (94, 197, 34)
+
         lines = (
             f"FPS: {result.fps:.1f}  |  Infer: {result.inference_ms:.1f} ms",
             f"Traffic: {result.density.total}  (L:{result.density.left}  C:{result.density.center}  R:{result.density.right})",
-            f"Lead Target: {lead_text}",
+            kin_line,
         )
 
         font = cv2.FONT_HERSHEY_SIMPLEX
@@ -194,7 +220,7 @@ class FrameVisualizer:
             y_pos = box_y1 + pad_y + 14 + idx * line_gap
             if y_pos >= box_y2 - 2:
                 break
-            color = (0, 120, 255) if (idx == 2 and result.lead_vehicle is not None) else (255, 255, 255)
+            color = status_color if idx == 2 else (255, 255, 255)
             cv2.putText(
                 canvas,
                 line,

@@ -19,6 +19,28 @@ class VehicleClass(str, Enum):
     TRUCK = "truck"
 
 
+class AlertLevel(str, Enum):
+    """Forward collision risk classification levels."""
+
+    SAFE = "SAFE"
+    WARNING = "WARNING"
+    DANGER = "DANGER"
+
+
+class PinholeMode(str, Enum):
+    """Bounding-box dimension used by the Pinhole distance model."""
+
+    HEIGHT = "height"
+    WIDTH = "width"
+
+
+class SmootherMode(str, Enum):
+    """Temporal filtering strategy for per-track distance smoothing."""
+
+    KALMAN = "kalman"
+    EMA = "ema"
+
+
 # COCO class ID -> VehicleClass mapping
 COCO_VEHICLE_CLASSES: dict[int, VehicleClass] = {
     2: VehicleClass.CAR,
@@ -26,6 +48,24 @@ COCO_VEHICLE_CLASSES: dict[int, VehicleClass] = {
     5: VehicleClass.BUS,
     7: VehicleClass.TRUCK,
 }
+
+
+@dataclass(frozen=True)
+class VehicleDimensions:
+    """Reference physical dimensions (meters) for a vehicle class."""
+
+    height_m: float
+    width_m: float
+
+    def __post_init__(self) -> None:
+        for name, val in (("height_m", self.height_m), ("width_m", self.width_m)):
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(float(val))
+                or float(val) <= 0.0
+            ):
+                raise ValueError(f"VehicleDimensions.{name} must be finite and > 0, got {val!r}.")
 
 
 @dataclass(frozen=True)
@@ -88,6 +128,7 @@ class TrackedVehicle:
     bbox: BoundingBox
     in_roi: bool = False
     is_lead: bool = False
+    distance_m: Optional[float] = None
 
     def __post_init__(self) -> None:
         if isinstance(self.track_id, bool) or not isinstance(self.track_id, int) or self.track_id < 0:
@@ -103,6 +144,14 @@ class TrackedVehicle:
             or not (0.0 <= float(self.confidence) <= 1.0)
         ):
             raise ValueError(f"confidence must be finite in [0.0, 1.0], got {self.confidence!r}.")
+        if self.distance_m is not None:
+            if (
+                isinstance(self.distance_m, bool)
+                or not isinstance(self.distance_m, (int, float))
+                or not math.isfinite(float(self.distance_m))
+                or float(self.distance_m) <= 0.0
+            ):
+                raise ValueError(f"distance_m must be finite and > 0, got {self.distance_m!r}.")
 
 
 @dataclass(frozen=True)
@@ -124,11 +173,110 @@ class ZoneDensity:
 
 
 @dataclass(frozen=True)
+class LeadKinematics:
+    """Smoothed distance, closing velocity, TTC, and debounced risk state for the lead vehicle."""
+
+    track_id: int
+    raw_distance_m: float
+    smoothed_distance_m: float
+    relative_velocity_mps: float
+    ttc_sec: Optional[float]
+    alert_level: AlertLevel
+
+    def __post_init__(self) -> None:
+        if isinstance(self.track_id, bool) or not isinstance(self.track_id, int) or self.track_id < 0:
+            raise ValueError(f"track_id must be a non-negative integer, got {self.track_id!r}.")
+        for name, val in (
+            ("raw_distance_m", self.raw_distance_m),
+            ("smoothed_distance_m", self.smoothed_distance_m),
+        ):
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(float(val))
+                or float(val) <= 0.0
+            ):
+                raise ValueError(f"LeadKinematics.{name} must be finite and > 0, got {val!r}.")
+        if (
+            isinstance(self.relative_velocity_mps, bool)
+            or not isinstance(self.relative_velocity_mps, (int, float))
+            or not math.isfinite(float(self.relative_velocity_mps))
+        ):
+            raise ValueError(
+                f"LeadKinematics.relative_velocity_mps must be finite, got {self.relative_velocity_mps!r}."
+            )
+        if self.ttc_sec is not None:
+            if (
+                isinstance(self.ttc_sec, bool)
+                or not isinstance(self.ttc_sec, (int, float))
+                or not math.isfinite(float(self.ttc_sec))
+                or float(self.ttc_sec) <= 0.0
+            ):
+                raise ValueError(f"LeadKinematics.ttc_sec must be finite and > 0, got {self.ttc_sec!r}.")
+        if not isinstance(self.alert_level, AlertLevel):
+            raise ValueError(f"alert_level must be an AlertLevel enum, got {self.alert_level!r}.")
+
+
+@dataclass(frozen=True)
+class AlertEvent:
+    """Deduplicated collision warning event emitted on escalation or cooldown expiry."""
+
+    frame_index: int
+    timestamp_sec: float
+    track_id: int
+    vehicle_class: VehicleClass
+    alert_level: AlertLevel
+    distance_m: float
+    relative_velocity_mps: float
+    ttc_sec: Optional[float]
+
+    def __post_init__(self) -> None:
+        if isinstance(self.frame_index, bool) or not isinstance(self.frame_index, int) or self.frame_index < 0:
+            raise ValueError(f"frame_index must be a non-negative integer, got {self.frame_index!r}.")
+        if (
+            isinstance(self.timestamp_sec, bool)
+            or not isinstance(self.timestamp_sec, (int, float))
+            or not math.isfinite(float(self.timestamp_sec))
+            or float(self.timestamp_sec) < 0.0
+        ):
+            raise ValueError(f"timestamp_sec must be finite and >= 0, got {self.timestamp_sec!r}.")
+        if isinstance(self.track_id, bool) or not isinstance(self.track_id, int) or self.track_id < 0:
+            raise ValueError(f"track_id must be a non-negative integer, got {self.track_id!r}.")
+        if not isinstance(self.vehicle_class, VehicleClass):
+            raise ValueError(f"vehicle_class must be a VehicleClass enum, got {self.vehicle_class!r}.")
+        if not isinstance(self.alert_level, AlertLevel):
+            raise ValueError(f"alert_level must be an AlertLevel enum, got {self.alert_level!r}.")
+        if (
+            isinstance(self.distance_m, bool)
+            or not isinstance(self.distance_m, (int, float))
+            or not math.isfinite(float(self.distance_m))
+            or float(self.distance_m) <= 0.0
+        ):
+            raise ValueError(f"distance_m must be finite and > 0, got {self.distance_m!r}.")
+        if (
+            isinstance(self.relative_velocity_mps, bool)
+            or not isinstance(self.relative_velocity_mps, (int, float))
+            or not math.isfinite(float(self.relative_velocity_mps))
+        ):
+            raise ValueError(
+                f"relative_velocity_mps must be finite, got {self.relative_velocity_mps!r}."
+            )
+        if self.ttc_sec is not None:
+            if (
+                isinstance(self.ttc_sec, bool)
+                or not isinstance(self.ttc_sec, (int, float))
+                or not math.isfinite(float(self.ttc_sec))
+                or float(self.ttc_sec) <= 0.0
+            ):
+                raise ValueError(f"ttc_sec must be finite and > 0, got {self.ttc_sec!r}.")
+
+
+@dataclass(frozen=True)
 class FrameAnalysisResult:
     """Structured analysis result for a single processed video frame.
 
-    Note: `inference_ms` and `fps` measure per-frame detection, tracking, and ROI
-    analysis execution time (excluding video decode, resize, annotation, and encode).
+    Note: `inference_ms` and `fps` measure per-frame detection, tracking, ROI, and
+    kinematics execution time (excluding video decode, resize, annotation, and encode).
     """
 
     frame_index: int
@@ -140,6 +288,8 @@ class FrameAnalysisResult:
     density: ZoneDensity
     inference_ms: float
     fps: float
+    lead_kinematics: Optional[LeadKinematics] = None
+    alert_event: Optional[AlertEvent] = None
 
 
 @dataclass(frozen=True)
@@ -158,6 +308,9 @@ class VideoRunSummary:
     avg_inference_ms: float
     unique_track_ids: int
     frames_with_lead_vehicle: int
+    warning_frames: int = 0
+    danger_frames: int = 0
+    alert_events_count: int = 0
 
 
 @runtime_checkable
