@@ -16,7 +16,15 @@ from typing import Optional, Sequence
 import cv2
 
 from src.app.controller import validate_model_path
-from src.core.config import VALID_DEVICES, ConfigValidationError, PipelineConfig
+from src.core.config import (
+    DEFAULT_DEPTH_MODEL_ID,
+    VALID_DEVICES,
+    ConfigValidationError,
+    PipelineConfig,
+    is_relative_depth_model,
+    validate_depth_model_id,
+)
+from src.core.depth import DepthAnythingDistanceEstimator, DepthAnythingV2Backend
 from src.core.detector import YoloBotSortDetector
 from src.core.models import DetectorProtocol
 from src.core.video_io import VideoIOError, VideoReader
@@ -33,14 +41,17 @@ from src.eval.kitti import (
     DEFAULT_MIN_DISTANCE_M,
     DEFAULT_TARGET_MAE_M,
     EvaluationError,
+    compare_pinhole_and_depth,
     compare_pinhole_modes,
     validate_kitti_dataset_inputs,
 )
 from src.eval.report import (
     export_dashcam_report,
     export_kitti_report,
+    export_kitti_three_way_report,
     format_dashcam_markdown,
     format_kitti_markdown,
+    format_kitti_three_way_markdown,
     validate_output_dir_arg,
 )
 
@@ -61,7 +72,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_kitti.add_argument(
         "--dataset-dir",
         required=True,
-        help="KITTI subset root containing calib/, label_2/, and (for detector mode) image_2/.",
+        help="KITTI subset root containing calib/, label_2/, and (for detector mode or --with-depth) image_2/.",
     )
     p_kitti.add_argument(
         "--mode",
@@ -75,7 +86,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="auto",
         type=lambda s: s.strip().lower(),
         choices=VALID_DEVICES,
-        help="Compute device for detector mode (auto/cuda/mps/cpu).",
+        help="Compute device for detector mode and/or --with-depth (auto/cuda/mps/cpu).",
     )
     p_kitti.add_argument("--conf", type=float, default=0.35, help="Detector confidence threshold in (0, 1].")
     p_kitti.add_argument("--iou-threshold", type=float, default=DEFAULT_IOU_THRESHOLD, help="Matching 2D IoU threshold.")
@@ -85,6 +96,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_kitti.add_argument("--max-occluded", type=int, default=DEFAULT_MAX_OCCLUDED, help="Max KITTI occlusion {0,1,2,3}.")
     p_kitti.add_argument("--max-samples", type=int, default=None, help="Optional cap on number of KITTI samples.")
     p_kitti.add_argument("--target-mae", type=float, default=DEFAULT_TARGET_MAE_M, help="Proposal target MAE (m).")
+    p_kitti.add_argument(
+        "--with-depth",
+        action="store_true",
+        help="Include Depth Anything V2 Small for 3-way KITTI accuracy & latency comparison.",
+    )
+    p_kitti.add_argument(
+        "--depth-model",
+        default=DEFAULT_DEPTH_MODEL_ID,
+        help="Allowlisted HuggingFace Depth Anything V2 checkpoint ID (used with --with-depth).",
+    )
+    p_kitti.add_argument(
+        "--depth-crop-ratio",
+        type=float,
+        default=0.50,
+        help="Centered bbox core-crop ratio in (0, 1] for depth median extraction (default: 0.50).",
+    )
     p_kitti.add_argument("--output-dir", default=None, help="Optional directory to write .md, .json, and .csv reports.")
 
     # Subcommand 2: Highway Dashcam Benchmark
@@ -131,15 +158,28 @@ def _parse_cli_video_path(raw: str, flag_name: str) -> Path:
 
 
 def _run_kitti_command(args: argparse.Namespace) -> int:
-    # Fail fast on all arguments, dataset layout, and output path BEFORE loading heavy YOLO weights
+    # Fail fast on all arguments, dataset layout, and output path BEFORE loading heavy models
     if args.output_dir is not None:
         validate_output_dir_arg(args.output_dir)
     if not math.isfinite(float(args.target_mae)) or float(args.target_mae) <= 0.0:
         raise EvaluationError(f"--target-mae must be finite and > 0, got {args.target_mae!r}.")
 
+    safe_depth_model: Optional[str] = None
+    if args.with_depth:
+        safe_depth_model = validate_depth_model_id(args.depth_model)
+        if is_relative_depth_model(safe_depth_model):
+            raise ConfigValidationError(
+                f"Relative depth checkpoint '{safe_depth_model}' outputs inverse disparity and cannot be "
+                "evaluated uncalibrated via CLI. Use a '*-Metric-Outdoor-*' checkpoint (e.g. "
+                f"'{DEFAULT_DEPTH_MODEL_ID}') or calibrate via fit_depth_scale_calibration() in Python."
+            )
+        crop_ratio = float(args.depth_crop_ratio)
+        if not math.isfinite(crop_ratio) or not (0.0 < crop_ratio <= 1.0):
+            raise EvaluationError(f"--depth-crop-ratio must be in (0.0, 1.0], got {args.depth_crop_ratio!r}.")
+
     validate_kitti_dataset_inputs(
         args.dataset_dir,
-        require_images=(args.mode == "detector"),
+        require_images=(args.mode == "detector" or bool(args.with_depth)),
         iou_threshold=args.iou_threshold,
         min_distance_m=args.min_dist,
         max_distance_m=args.max_dist,
@@ -153,6 +193,31 @@ def _run_kitti_command(args: argparse.Namespace) -> int:
         safe_model = validate_model_path(args.model)
         cfg = PipelineConfig(model_path=safe_model, device=args.device, conf_threshold=args.conf)
         detector = YoloBotSortDetector(config=cfg)
+
+    if args.with_depth and safe_depth_model is not None:
+        depth_backend = DepthAnythingV2Backend(model_id=safe_depth_model, device=args.device)
+        depth_estimator = DepthAnythingDistanceEstimator(
+            backend=depth_backend,
+            core_crop_ratio=float(args.depth_crop_ratio),
+        )
+        three_way = compare_pinhole_and_depth(
+            args.dataset_dir,
+            depth_estimator=depth_estimator,
+            model_id=safe_depth_model,
+            detector=detector,
+            iou_threshold=args.iou_threshold,
+            min_distance_m=args.min_dist,
+            max_distance_m=args.max_dist,
+            max_truncated=args.max_truncated,
+            max_occluded=args.max_occluded,
+            max_samples=args.max_samples,
+            target_mae_m=args.target_mae,
+        )
+        print(format_kitti_three_way_markdown(three_way))
+        if args.output_dir is not None:
+            exported = export_kitti_three_way_report(three_way, args.output_dir)
+            print(f"3-way KITTI reports exported to: {exported['markdown'].parent}")
+        return 0
 
     report = compare_pinhole_modes(
         args.dataset_dir,
