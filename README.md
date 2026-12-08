@@ -36,7 +36,13 @@ pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-> **Lưu ý GPU NVIDIA (CUDA):** Để đạt tốc độ xử lý thời gian thực `20–30 FPS` trên Laptop/PC có GPU NVIDIA, cài bản `torch` tương ứng với CUDA trước khi chạy `pip install -r requirements.txt` (tham khảo `https://pytorch.org/get-started/locally/`).
+> **Lưu ý GPU NVIDIA (CUDA):** Để đạt tốc độ xử lý thời gian thực `20–30 FPS` trên Laptop/PC có GPU NVIDIA (như RTX 4060 Laptop 8 GB), cài bản `torch` tương ứng với CUDA trước khi chạy `pip install -r requirements.txt` (tham khảo `https://pytorch.org/get-started/locally/`).
+>
+> **Tùy chọn mở rộng Depth Anything V2 Small (`SPEC-005`):** Nếu muốn thử nghiệm ước lượng độ sâu đơn mắt bằng Deep Learning và so sánh 3 phương pháp trên KITTI, cài thêm optional extra:
+> ```bash
+> pip install -e ".[depth]"
+> # hoặc: pip install "transformers>=4.45.0" "pillow>=10.0.0"
+> ```
 
 ## Hướng dẫn sử dụng
 
@@ -61,7 +67,7 @@ streamlit run src/app/dashboard.py
 ### 3. Chạy bộ đánh giá định lượng & Benchmark (`src/eval/`)
 
 **a) Đánh giá sai số khoảng cách trên tập con KITTI (`HEIGHT` vs `WIDTH`):**
-Cấu trúc thư mục tập con KITTI gồm `calib/*.txt`, `label_2/*.txt` và (khi dùng `--mode detector`) `image_2/*.png`:
+Cấu trúc thư mục tập con KITTI gồm `calib/*.txt`, `label_2/*.txt` và (khi dùng `--mode detector` hoặc `--with-depth`) `image_2/*.png`:
 ```bash
 # Chế độ Oracle (đánh giá sai số Pinhole thuần trên GT 2D bbox, chạy CPU không cần weights)
 python -m src.eval.cli kitti \
@@ -76,6 +82,15 @@ python -m src.eval.cli kitti \
   --model yolo11s.pt \
   --device auto \
   --output-dir outputs/eval_kitti_detector
+
+# So sánh 3 phương pháp (Pinhole HEIGHT vs WIDTH vs Depth Anything V2 Small)
+python -m src.eval.cli kitti \
+  --dataset-dir data/kitti \
+  --mode oracle \
+  --with-depth \
+  --depth-model depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf \
+  --device auto \
+  --output-dir outputs/eval_kitti_3way
 ```
 
 **b) Benchmark hiệu năng trên video Highway Dashcam (`FPS`, `ID Switch`, `FPR`):**
