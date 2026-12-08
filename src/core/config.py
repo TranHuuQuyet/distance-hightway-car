@@ -7,10 +7,19 @@ import math
 from types import MappingProxyType
 from typing import Mapping, Optional, Sequence
 
-from src.core.models import PinholeMode, SmootherMode, VehicleClass, VehicleDimensions
+from src.core.models import DistanceMethod, PinholeMode, SmootherMode, VehicleClass, VehicleDimensions
 
 VALID_DEVICES: tuple[str, ...] = ("auto", "cuda", "mps", "cpu")
 RESOLVED_DEVICES: tuple[str, ...] = ("cuda", "mps", "cpu")
+DEFAULT_DEPTH_MODEL_ID: str = "depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf"
+RELATIVE_DEPTH_MODELS: tuple[str, ...] = (
+    "depth-anything/Depth-Anything-V2-Small-hf",
+)
+ALLOWED_DEPTH_MODELS: tuple[str, ...] = (
+    "depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf",
+    "depth-anything/Depth-Anything-V2-Small-hf",
+    "depth-anything/Depth-Anything-V2-Metric-Outdoor-Base-hf",
+)
 
 DEFAULT_VEHICLE_DIMENSIONS: Mapping[VehicleClass, VehicleDimensions] = MappingProxyType(
     {
@@ -24,6 +33,25 @@ DEFAULT_VEHICLE_DIMENSIONS: Mapping[VehicleClass, VehicleDimensions] = MappingPr
 
 class ConfigValidationError(ValueError):
     """Raised when pipeline configuration or device settings are invalid."""
+
+
+def validate_depth_model_id(model_id: object) -> str:
+    """Validate a HuggingFace Depth Anything V2 checkpoint ID against the strict allowlist."""
+    if not isinstance(model_id, str):
+        raise ConfigValidationError(f"depth_model_id must be a string, got {type(model_id).__name__}.")
+    stripped = model_id.strip()
+    if not stripped or "\x00" in stripped or "://" in stripped or ".." in stripped:
+        raise ConfigValidationError(f"Invalid or unsafe depth_model_id: {model_id!r}.")
+    if stripped not in ALLOWED_DEPTH_MODELS:
+        raise ConfigValidationError(
+            f"Unsupported depth_model_id {model_id!r}. Allowed: {ALLOWED_DEPTH_MODELS}."
+        )
+    return stripped
+
+
+def is_relative_depth_model(model_id: object) -> bool:
+    """Return True if an allowlisted Depth Anything V2 checkpoint outputs relative inverse disparity."""
+    return validate_depth_model_id(model_id) in RELATIVE_DEPTH_MODELS
 
 
 def _require_positive_int(value: object, name: str) -> int:
@@ -301,6 +329,10 @@ class PipelineConfig:
     ema_alpha: float = 0.35
     max_stale_frames: int = 30
     alert_thresholds: AlertThresholds = field(default_factory=AlertThresholds)
+    distance_method: DistanceMethod = DistanceMethod.PINHOLE
+    depth_model_id: str = DEFAULT_DEPTH_MODEL_ID
+    depth_core_crop_ratio: float = 0.50
+    depth_stride: int = 1
 
     def __post_init__(self) -> None:
         if not isinstance(self.model_path, str) or not self.model_path.strip():
@@ -356,3 +388,15 @@ class PipelineConfig:
         _require_positive_int(self.max_stale_frames, "max_stale_frames")
         if not isinstance(self.alert_thresholds, AlertThresholds):
             raise ConfigValidationError("alert_thresholds must be an AlertThresholds instance.")
+        if not isinstance(self.distance_method, DistanceMethod):
+            raise ConfigValidationError(
+                f"distance_method must be a DistanceMethod enum, got {self.distance_method!r}."
+            )
+        object.__setattr__(self, "depth_model_id", validate_depth_model_id(self.depth_model_id))
+        crop_ratio = _require_finite_float(self.depth_core_crop_ratio, "depth_core_crop_ratio")
+        if not (0.0 < crop_ratio <= 1.0):
+            raise ConfigValidationError(
+                f"depth_core_crop_ratio must be in (0.0, 1.0], got {crop_ratio}."
+            )
+        object.__setattr__(self, "depth_core_crop_ratio", crop_ratio)
+        _require_positive_int(self.depth_stride, "depth_stride")

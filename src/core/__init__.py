@@ -2,12 +2,24 @@
 
 from src.core.alerts import CollisionAlertEngine
 from src.core.config import (
+    ALLOWED_DEPTH_MODELS,
+    DEFAULT_DEPTH_MODEL_ID,
     DEFAULT_VEHICLE_DIMENSIONS,
+    RELATIVE_DEPTH_MODELS,
     AlertThresholds,
     CameraConfig,
     ConfigValidationError,
     PipelineConfig,
+    is_relative_depth_model,
     resolve_device,
+    validate_depth_model_id,
+)
+from src.core.depth import (
+    DepthAnythingDistanceEstimator,
+    DepthAnythingV2Backend,
+    DepthBackendProtocol,
+    DepthScaleCalibration,
+    fit_depth_scale_calibration,
 )
 from src.core.detector import YoloBotSortDetector
 from src.core.distance import PinholeDistanceEstimator
@@ -17,6 +29,7 @@ from src.core.models import (
     AlertLevel,
     BoundingBox,
     DetectorProtocol,
+    DistanceMethod,
     FrameAnalysisResult,
     LeadKinematics,
     PinholeMode,
@@ -34,6 +47,7 @@ from src.core.video_io import VideoIOError, VideoReader, VideoWriter, resize_fra
 from src.core.visualizer import FrameVisualizer
 
 __all__ = [
+    "ALLOWED_DEPTH_MODELS",
     "AlertEvent",
     "AlertLevel",
     "AlertThresholds",
@@ -42,8 +56,14 @@ __all__ = [
     "CameraConfig",
     "CollisionAlertEngine",
     "ConfigValidationError",
+    "DEFAULT_DEPTH_MODEL_ID",
     "DEFAULT_VEHICLE_DIMENSIONS",
+    "DepthAnythingDistanceEstimator",
+    "DepthAnythingV2Backend",
+    "DepthBackendProtocol",
+    "DepthScaleCalibration",
     "DetectorProtocol",
+    "DistanceMethod",
     "DistanceSmoother",
     "FrameAnalysisResult",
     "FrameVisualizer",
@@ -52,6 +72,7 @@ __all__ = [
     "PinholeDistanceEstimator",
     "PinholeMode",
     "PipelineConfig",
+    "RELATIVE_DEPTH_MODELS",
     "RoiTargetAnalyzer",
     "SmootherMode",
     "TrackedVehicle",
@@ -63,7 +84,10 @@ __all__ = [
     "VideoWriter",
     "YoloBotSortDetector",
     "ZoneDensity",
+    "fit_depth_scale_calibration",
+    "is_relative_depth_model",
     "resize_frame",
     "resolve_device",
     "validate_bgr_frame",
+    "validate_depth_model_id",
 ]

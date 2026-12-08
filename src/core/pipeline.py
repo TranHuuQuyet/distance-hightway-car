@@ -11,12 +11,14 @@ import cv2
 import numpy as np
 
 from src.core.alerts import CollisionAlertEngine
-from src.core.config import PipelineConfig
+from src.core.config import ConfigValidationError, PipelineConfig, is_relative_depth_model
+from src.core.depth import DepthAnythingDistanceEstimator, DepthAnythingV2Backend
 from src.core.detector import YoloBotSortDetector
 from src.core.distance import PinholeDistanceEstimator
 from src.core.models import (
     AlertLevel,
     DetectorProtocol,
+    DistanceMethod,
     FrameAnalysisResult,
     TrackedVehicle,
     VideoRunSummary,
@@ -39,8 +41,24 @@ class HighwayPipeline:
         self,
         config: PipelineConfig,
         detector: Optional[DetectorProtocol] = None,
+        depth_estimator: Optional[DepthAnythingDistanceEstimator] = None,
     ) -> None:
         self._config = config
+        if depth_estimator is not None and not isinstance(depth_estimator, DepthAnythingDistanceEstimator):
+            raise ConfigValidationError(
+                f"depth_estimator must be a DepthAnythingDistanceEstimator instance, got {depth_estimator!r}."
+            )
+        if (
+            config.distance_method == DistanceMethod.DEPTH_ANYTHING
+            and depth_estimator is None
+            and is_relative_depth_model(config.depth_model_id)
+        ):
+            raise ConfigValidationError(
+                f"Relative depth checkpoint '{config.depth_model_id}' outputs inverse disparity "
+                "and cannot be used uncalibrated in HighwayPipeline. Use a '*-Metric-Outdoor-*' "
+                "checkpoint or pass a calibrated DepthAnythingDistanceEstimator."
+            )
+
         self._detector: DetectorProtocol = (
             detector if detector is not None else YoloBotSortDetector(config)
         )
@@ -55,6 +73,21 @@ class HighwayPipeline:
             region_split_ratios=config.region_split_ratios,
         )
         self._distance_estimator = PinholeDistanceEstimator(camera=config.camera)
+        self._depth_estimator: Optional[DepthAnythingDistanceEstimator] = None
+        if config.distance_method == DistanceMethod.DEPTH_ANYTHING:
+            if depth_estimator is not None:
+                self._depth_estimator = depth_estimator
+            else:
+                backend = DepthAnythingV2Backend(
+                    model_id=config.depth_model_id,
+                    device=config.device,
+                )
+                self._depth_estimator = DepthAnythingDistanceEstimator(
+                    backend=backend,
+                    core_crop_ratio=config.depth_core_crop_ratio,
+                )
+        self._cached_depth_map: Optional[np.ndarray] = None
+        self._depth_frames_seen: int = 0
         self._smoother = DistanceSmoother(
             mode=config.smoother_mode,
             ema_alpha=config.ema_alpha,
@@ -126,12 +159,30 @@ class HighwayPipeline:
         lead_vel: float = 0.0
         smoothed_cache: dict[int, tuple[float, float]] = {}
 
+        depth_map: Optional[np.ndarray] = None
+        if self._depth_estimator is not None:
+            if not roi_vehicles:
+                # Skip depth inference on empty frames and invalidate stale road-only cache
+                self._cached_depth_map = None
+                self._depth_frames_seen = 0
+            else:
+                if self._cached_depth_map is None or self._depth_frames_seen >= self._config.depth_stride:
+                    self._cached_depth_map = self._depth_estimator.predict_depth_map(resized_bgr)
+                    self._depth_frames_seen = 1
+                else:
+                    self._depth_frames_seen += 1
+                depth_map = self._cached_depth_map
+
         for vehicle in roi_vehicles:
-            raw_dist_m = self._distance_estimator.estimate(
-                vehicle,
-                frame_width=self._config.target_width,
-                frame_height=self._config.target_height,
-            )
+            raw_dist_m: Optional[float] = None
+            if depth_map is not None and self._depth_estimator is not None:
+                raw_dist_m = self._depth_estimator.estimate_from_depth_map(depth_map, vehicle)
+            if raw_dist_m is None:
+                raw_dist_m = self._distance_estimator.estimate(
+                    vehicle,
+                    frame_width=self._config.target_width,
+                    frame_height=self._config.target_height,
+                )
             smoothed_dist_m: Optional[float] = None
             vel_mps: float = 0.0
             if raw_dist_m is not None:
@@ -262,6 +313,8 @@ class HighwayPipeline:
                     reset_fn()
                 self._smoother.reset()
                 self._alert_engine.reset()
+                self._cached_depth_map = None
+                self._depth_frames_seen = 0
                 if validated_out is not None:
                     writer = VideoWriter(
                         output_path=validated_out,
@@ -316,6 +369,8 @@ class HighwayPipeline:
                             if is_closed:
                                 break
         finally:
+            self._cached_depth_map = None
+            self._depth_frames_seen = 0
             if writer is not None:
                 writer.close()
             if window_opened:

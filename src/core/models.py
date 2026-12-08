@@ -41,6 +41,13 @@ class SmootherMode(str, Enum):
     EMA = "ema"
 
 
+class DistanceMethod(str, Enum):
+    """Monocular vehicle distance estimation strategy."""
+
+    PINHOLE = "pinhole"
+    DEPTH_ANYTHING = "depth_anything"
+
+
 # COCO class ID -> VehicleClass mapping
 COCO_VEHICLE_CLASSES: dict[int, VehicleClass] = {
     2: VehicleClass.CAR,
