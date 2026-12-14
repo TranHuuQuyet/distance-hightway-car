@@ -94,7 +94,7 @@ flowchart LR
 
 #### UC-01 — Phân tích video trên Web Dashboard
 1. Người dùng chọn nguồn video: tải file lên (`Upload Video`) hoặc chọn clip mẫu trong `data/samples/` (`Sample Clips`).
-2. Người dùng tinh chỉnh tham số trên thanh bên (mô hình YOLO, thiết bị `auto/cuda/mps/cpu`, confidence, chế độ Pinhole `height/width`, `FOV` hoặc `focal_length_px`, bộ lọc `kalman/ema`, 4 thông số hình thang ROI, ngưỡng `WARNING`/`DANGER`, `debounce_frames`, `cooldown_sec`).
+2. Người dùng tinh chỉnh tham số trên thanh bên (mô hình YOLO, thiết bị `auto/cuda/mps/cpu`, confidence, phương pháp khoảng cách `pinhole` / `depth_anything` kèm checkpoint metric outdoor & stride, chế độ Pinhole `height/width`, `FOV` hoặc `focal_length_px`, bộ lọc `kalman/ema`, 4 thông số hình thang ROI, ngưỡng `WARNING`/`DANGER`, `debounce_frames`, `cooldown_sec`, và tùy chọn **Export Annotated Video (.mp4)**).
 3. Người dùng nhấn **Start Highway Analysis**.
 4. Hệ thống tạo `session_id` hợp lệ, khởi tạo `DashboardSessionRunner`, xử lý từng khung hình và cập nhật trực tiếp: khung hình đã gắn nhãn, 5 thẻ KPI (`FPS`, `Risk Status`, `Lead Distance`, `TTC`, `Traffic L/C/R`) và 2 biểu đồ trượt (`Distance & TTC` và `3-Zone Density`).
 5. Khi phát sinh `AlertEvent` đã qua debounce và cooldown, hệ thống tự động ghi bản ghi vào SQLite và lưu ảnh JPEG snapshot vào `outputs/snapshots/<session_id>/`.
@@ -127,9 +127,9 @@ flowchart LR
   $$d_{raw} = \frac{S_{ref} \cdot f_{px}}{s_{px}}$$
   hỗ trợ cả hai chế độ `PinholeMode.HEIGHT` (mặc định, ổn định khi xe tạt chéo làn) và `PinholeMode.WIDTH`, tự suy ra tiêu cự hiệu dụng $f_{px}$ từ góc nhìn `fov_deg` khi không chỉ định tường minh `focal_length_px`, trả về `None` nếu kích thước khung bao $< 1.0\text{ px}$ và giới hạn kết quả trong đoạn $[0.5,\ 200.0]\text{ m}$.
 - **FR-08 (Làm mượt chuỗi khoảng cách theo `track_id`):** Hệ thống phải làm mượt chuỗi $d(t)$ độc lập cho từng `track_id` bằng **1D Kalman Filter** (mặc định) hoặc **EMA** (với `ema_alpha ∈ (0, 1]`), đồng thời tự động giải phóng trạng thái các track không xuất hiện quá `max_stale_frames` (mặc định `30` khung hình).
-- **FR-09 (Ước lượng độ sâu tùy chọn Depth Anything V2 Small):** Hệ thống hỗ trợ phương pháp `DistanceMethod.DEPTH_ANYTHING` với:
+- **FR-09 (Ước lượng độ sâu tùy chọn Depth Anything V2 Small):** Hệ thống hỗ trợ phương pháp `DistanceMethod.DEPTH_ANYTHING` xuyên suốt `HighwayPipeline`, CLI lõi (`src.core.cli`), Web Dashboard (`src.app`) và KITTI 3 chiều (`src.eval.cli`) với:
   - Lazy-import `transformers` và `PIL` để không ảnh hưởng luồng Pinhole khi chưa cài gói mở rộng.
-  - Danh sách cho phép (**allowlist**) checkpoint HuggingFace hợp lệ (mặc định `depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf`).
+  - Danh sách cho phép (**allowlist**) checkpoint HuggingFace hợp lệ; riêng suy luận video trực tiếp trên CLI & Dashboard giới hạn ở nhóm checkpoint metric outdoor (`METRIC_DEPTH_MODELS`, mặc định `depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf`) để chặn model relative chưa hiệu chuẩn.
   - Trích xuất trung vị (**median**) vùng lõi trung tâm bounding box theo tỷ lệ `depth_core_crop_ratio` (mặc định `0.50`).
   - Hỗ trợ `depth_stride ≥ 1` để cân bằng tốc độ trên video và tự động fallback sang Pinhole khi vùng crop không hợp lệ.
 
@@ -145,14 +145,14 @@ flowchart LR
 
 ### 4.6 Trực quan hóa & CLI độc lập
 - **FR-13 (Vẽ trực quan khung hình):** `FrameVisualizer` phải vẽ vùng hình thang ROI, đường chia 3 vùng, bounding box và `track_id` từng phương tiện, nổi bật `lead_vehicle`, quỹ đạo di chuyển, banner trạng thái `SAFE`/`WARNING`/`DANGER` và bảng thông số `d`, `v_rel`, `TTC`, `FPS`, mật độ `L/C/R`.
-- **FR-14 (CLI lõi xử lý):** `python -m src.core.cli` phải hỗ trợ các cờ `--input`, `--output`, `--model`, `--device`, `--conf`, `--max-frames`, `--no-display` và in tóm tắt phiên chạy (`device`, `frames`, `avg_fps`, `avg_inference_ms`, `unique_tracks`, `lead_frames`, `warning_frames`, `danger_frames`, `alerts`).
+- **FR-14 (CLI lõi xử lý):** `python -m src.core.cli` phải hỗ trợ các cờ `--input`, `--output`, `--model`, `--device`, `--conf`, `--pinhole-mode`, `--smoother`, `--distance-method`, `--depth-model`, `--depth-crop-ratio`, `--depth-stride`, `--max-frames`, `--no-display` và in tóm tắt phiên chạy (`device`, `frames`, `avg_fps`, `avg_inference_ms`, `unique_tracks`, `lead_frames`, `warning_frames`, `danger_frames`, `alerts`).
 
 ### 4.7 Lưu trữ sự kiện & Xuất báo cáo
 - **FR-15 (Lưu trữ SQLite & Snapshot JPEG):** `AlertEventStore` phải tự khởi tạo bảng `alert_events` cùng chỉ mục trong SQLite (chế độ `WAL`, `busy_timeout=5000`), chỉ chấp nhận bản ghi `WARNING`/`DANGER`, lưu ảnh khung hình gắn nhãn dạng JPEG trong `outputs/snapshots/<session_id>/` và hỗ trợ truy vấn lọc theo `session_id`, `alert_level` cùng thống kê phiên (`SessionAlertStats`).
 - **FR-16 (Xuất CSV an toàn):** Hệ thống phải xuất danh sách sự kiện ra định dạng CSV chuẩn UTF-8 với 13 cột cố định và tự động vô hiệu hóa ký tự mở đầu công thức bảng tính (`=`, `+`, `-`, `@`, ký tự điều khiển/BOM) chống lỗ hổng **CSV Formula Injection**.
 
 ### 4.8 Giao diện Web Dashboard (`Streamlit`)
-- **FR-17 (Cấu hình & Giám sát trực tiếp):** Tab *Live Analysis & Telemetry* phải cho phép chọn/tải video, điều chỉnh toàn bộ tham số camera/ROI/smoother/ngưỡng cảnh báo, chạy phân tích theo luồng từng khung hình, hiển thị video annotated, 5 KPI trực tiếp, biểu đồ chuỗi thời gian `Distance (m)` & `TTC (s)` (cửa sổ 150 điểm) và biểu đồ cột mật độ 3 vùng.
+- **FR-17 (Cấu hình, Giám sát trực tiếp & Xuất video `.mp4`):** Tab *Live Analysis & Telemetry* phải cho phép chọn/tải video, điều chỉnh toàn bộ tham số camera/ROI/smoother/ngưỡng cảnh báo, chuyển đổi phương pháp khoảng cách `pinhole` / `depth_anything` (với `METRIC_DEPTH_MODELS`, `depth_core_crop_ratio`, `depth_stride`), chạy phân tích theo luồng từng khung hình, hiển thị video annotated, 5 KPI trực tiếp, biểu đồ chuỗi thời gian `Distance (m)` & `TTC (s)` (cửa sổ 150 điểm), biểu đồ cột mật độ 3 vùng, và tùy chọn xuất + tải trực tiếp video `.mp4` đã gắn nhãn lưu an toàn tại `outputs/videos/<session_id>_annotated.mp4`.
 - **FR-18 (Tra cứu lịch sử & Tải báo cáo):** Tab *Alert History & Export* phải cho phép lọc sự kiện theo phiên (`Session`) và mức cảnh báo (`Alert Level`), xem 5 chỉ số tổng hợp, tải tệp CSV trực tiếp, hiển thị bảng dữ liệu chi tiết và lưới xem trước ảnh snapshot (kèm kiểm tra đường dẫn an toàn nằm trong `snapshots_dir`).
 
 ### 4.9 Đánh giá định lượng & Benchmark (`src/eval/`)
@@ -172,7 +172,7 @@ flowchart LR
 | **NFR-04** | Độ ổn định theo dõi | Giữ ổn định định danh `track_id` xe mục tiêu $\ge 90\%$ thời lượng xe ở trong ROI trên bộ clip Highway Dashcam test. |
 | **NFR-05** | Độ tin cậy cảnh báo | Tỷ lệ báo động giả (`DANGER` trên các clip lái xe an toàn bình thường) phải $< 5\%$ tổng số khung hình. |
 | **NFR-06** | Tính di động đa nền tảng | Hỗ trợ Python `3.10`–`3.11` trên Linux/Windows/macOS với fallback phần cứng tự động `cuda` → `mps` → `cpu` và tương thích Streamlit `1.35`–`1.49+`. |
-| **NFR-07** | Bảo mật & Toàn vẹn I/O | Chống Path Traversal cho `session_id`, `video_name`, đường dẫn snapshot và `model_path`; chặn CSV Formula Injection; áp dụng allowlist nghiêm ngặt cho HuggingFace `depth_model_id`; ghi file báo cáo theo cơ chế nguyên tử (temp file + replace). |
+| **NFR-07** | Bảo mật & Toàn vẹn I/O | Chống Path Traversal & symlink escape cho `session_id`, `video_name`, đường dẫn snapshot, video xuất (`outputs/videos/`) và `model_path`; chặn CSV Formula Injection; áp dụng allowlist nghiêm ngặt cho HuggingFace `depth_model_id`; ghi file báo cáo theo cơ chế nguyên tử (temp file + replace). |
 | **NFR-08** | Xác thực dữ liệu đầu vào | Mọi cấu hình (`PipelineConfig`, `CameraConfig`, `AlertThresholds`) và đối tượng miền (`BoundingBox`, `TrackedVehicle`, `LeadKinematics`, `AlertEvent`) phải kiểm tra chặt kiểu dữ liệu, giá trị hữu hạn (`NaN`/`Inf`) và miền hợp lệ ngay khi khởi tạo (`frozen=True`). |
 | **NFR-09** | Kiến trúc & Khả năng bảo trì | Không trộn toán học CV/động học vào lớp UI (`src/app/dashboard.py`); tập trung toàn bộ hằng số tinh chỉnh vào lớp cấu hình kiểu hóa (`src/core/config.py`). |
 | **NFR-10** | Khả năng kiểm thử tự động | Toàn bộ bộ unit test (`tests/`) phải chạy hoàn toàn **offline trên CPU**, mang tính tất định (**deterministic**), không yêu cầu kết nối mạng, GPU hay tải trọng số mô hình. |
@@ -231,7 +231,7 @@ CREATE INDEX IF NOT EXISTS idx_alert_events_level
 ### 6.4 Giao diện dòng lệnh (CLI Contracts)
 | Lệnh | Mục đích | Mã thoát |
 | :--- | :--- | :--- |
-| `python -m src.core.cli --input <video> [--output <mp4>] [--model yolo11s.pt] [--device auto] [--conf 0.35] [--max-frames N] [--no-display]` | Chạy pipeline lõi độc lập UI, đo FPS thuần và xuất video demo | `0` (thành công), `1` (lỗi cấu hình/I/O) |
+| `python -m src.core.cli --input <video> [--output <mp4>] [--model yolo11s.pt] [--device auto] [--conf 0.35] [--pinhole-mode height\|width] [--smoother kalman\|ema] [--distance-method pinhole\|depth_anything] [--depth-model <metric_id>] [--depth-crop-ratio 0.50] [--depth-stride 1] [--max-frames N] [--no-display]` | Chạy pipeline lõi độc lập UI, đo FPS thuần và xuất video demo | `0` (thành công), `1` (lỗi cấu hình/I/O) |
 | `streamlit run src/app/dashboard.py` | Khởi chạy Web Dashboard giám sát & tra cứu lịch sử | Tiến trình web Streamlit |
 | `python -m src.eval.cli kitti --dataset-dir <dir> [--mode oracle\|detector] [--with-depth] [--output-dir <dir>]` | Đánh giá sai số khoảng cách 2 chiều / 3 chiều trên tập con KITTI | `0` (thành công), `1` (lỗi) |
 | `python -m src.eval.cli dashcam --videos <clip...> [--safe-videos <clip...>] [--output-dir <dir>]` | Benchmark `FPS`, `ID Switch`, `Lead Stability`, `FPR` trên video dashcam | `0` (thành công), `1` (lỗi) |
@@ -246,12 +246,12 @@ CREATE INDEX IF NOT EXISTS idx_alert_events_level
 | **FR-03, FR-04** | `src/core/detector.py`, `src/core/config.py`, `src/core/models.py` | `tests/test_core_week1.py` | Đã hoàn thành & Pass |
 | **FR-05, FR-06** | `src/core/roi.py`, `src/core/config.py` | `tests/test_core_week1.py` | Đã hoàn thành & Pass |
 | **FR-07, FR-08** | `src/core/distance.py`, `src/core/smoothing.py` | `tests/test_core_week2.py` | Đã hoàn thành & Pass |
-| **FR-09** | `src/core/depth.py`, `src/core/pipeline.py`, `src/core/config.py` | `tests/test_depth_week5.py` | Đã hoàn thành & Pass |
+| **FR-09** | `src/core/depth.py`, `src/core/pipeline.py`, `src/core/config.py`, `src/core/cli.py`, `src/app/` | `tests/test_depth_week5.py`, `tests/test_upgrades_week6.py` | Đã hoàn thành & Pass |
 | **FR-10, FR-11, FR-12** | `src/core/alerts.py`, `src/core/pipeline.py` | `tests/test_core_week2.py` | Đã hoàn thành & Pass |
-| **FR-13, FR-14** | `src/core/visualizer.py`, `src/core/cli.py`, `src/core/pipeline.py` | `tests/test_core_week1.py`, `tests/test_core_week2.py` | Đã hoàn thành & Pass |
+| **FR-13, FR-14** | `src/core/visualizer.py`, `src/core/cli.py`, `src/core/pipeline.py` | `tests/test_core_week1.py`, `tests/test_core_week2.py`, `tests/test_upgrades_week6.py` | Đã hoàn thành & Pass |
 | **FR-15, FR-16** | `src/storage/event_store.py` | `tests/test_storage_dashboard_week3.py` | Đã hoàn thành & Pass |
-| **FR-17, FR-18** | `src/app/controller.py`, `src/app/dashboard.py` | `tests/test_storage_dashboard_week3.py` | Đã hoàn thành & Pass |
+| **FR-17, FR-18** | `src/app/controller.py`, `src/app/dashboard.py` | `tests/test_storage_dashboard_week3.py`, `tests/test_upgrades_week6.py` | Đã hoàn thành & Pass |
 | **FR-19, FR-21** | `src/eval/kitti.py`, `src/eval/dashcam.py`, `src/eval/report.py`, `src/eval/cli.py` | `tests/test_eval_week4.py` | Đã hoàn thành & Pass |
 | **FR-20** | `src/eval/kitti.py`, `src/eval/report.py`, `src/eval/cli.py` | `tests/test_depth_week5.py` | Đã hoàn thành & Pass |
-| **NFR-06, NFR-07, NFR-08, NFR-09, NFR-10** | Toàn bộ `src/` | Toàn bộ `tests/` (**92/92 unit tests passed**) | Đã xác minh tự động |
+| **NFR-06, NFR-07, NFR-08, NFR-09, NFR-10** | Toàn bộ `src/`, `.github/workflows/ci.yml` | Toàn bộ `tests/` (**unit tests offline CPU + GitHub Actions CI Python 3.10/3.11**) | Đã xác minh tự động |
 | **NFR-01, NFR-03, NFR-04, NFR-05** | `src/core/`, `src/eval/` | Cần chạy thực nghiệm trên tập KITTI thật & clip Highway Dashcam trên GPU mục tiêu | Chờ số liệu thực nghiệm |
