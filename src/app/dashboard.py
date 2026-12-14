@@ -13,7 +13,7 @@ import math
 from pathlib import Path
 import sys
 import tempfile
-from typing import Optional, Protocol
+from typing import Optional, Protocol, Union
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -24,18 +24,26 @@ import streamlit as st
 
 from src.app.controller import (
     DEFAULT_MODELS_DIR,
+    DEFAULT_VIDEOS_DIR,
     SUPPORTED_VIDEO_EXTENSIONS,
     DashboardSessionRunner,
     DashboardSettings,
     FrameTelemetryPoint,
+    build_export_video_path,
     build_pipeline_config,
     create_session_id,
     discover_model_weights,
     discover_sample_videos,
+    resolve_safe_export_video,
     save_uploaded_bytes,
 )
-from src.core.config import VALID_DEVICES, ConfigValidationError
-from src.core.models import AlertLevel, PinholeMode, SmootherMode
+from src.core.config import (
+    DEFAULT_DEPTH_MODEL_ID,
+    METRIC_DEPTH_MODELS,
+    VALID_DEVICES,
+    ConfigValidationError,
+)
+from src.core.models import AlertLevel, DistanceMethod, PinholeMode, SmootherMode
 from src.core.video_io import VideoIOError
 from src.storage.event_store import AlertEventStore, StorageError
 
@@ -46,6 +54,7 @@ LIVE_CHART_WINDOW = 150
 LIVE_CHART_UPDATE_STRIDE = 5
 _ALL_SESSIONS_OPTION = "(All Sessions)"
 _ALL_LEVELS_OPTION = "(All Levels)"
+_LAST_EXPORTED_VIDEO_KEY = "last_exported_video_path"
 
 
 class _UploadedFileLike(Protocol):
@@ -185,6 +194,29 @@ def _render_sidebar() -> tuple[DashboardSettings, Optional[Path], Optional[_Uplo
     conf_threshold = st.sidebar.slider("Confidence Threshold", 0.10, 0.90, 0.35, 0.05)
 
     st.sidebar.subheader("Camera & Smoothing")
+    distance_method_str = str(
+        st.sidebar.selectbox(
+            "Distance Method",
+            options=[m.value for m in DistanceMethod],
+            index=0,
+        )
+    )
+    depth_model_id = DEFAULT_DEPTH_MODEL_ID
+    depth_core_crop_ratio = 0.50
+    depth_stride = 1
+    if distance_method_str == DistanceMethod.DEPTH_ANYTHING.value:
+        depth_model_id = str(
+            st.sidebar.selectbox(
+                "Depth Model",
+                options=list(METRIC_DEPTH_MODELS),
+                index=0,
+            )
+        )
+        depth_core_crop_ratio = float(
+            st.sidebar.slider("Depth Core Crop Ratio", 0.20, 1.00, 0.50, 0.05)
+        )
+        depth_stride = int(st.sidebar.slider("Depth Stride", 1, 10, 1, 1))
+
     pinhole_mode_str = st.sidebar.selectbox("Pinhole Mode", options=[m.value for m in PinholeMode], index=0)
     use_explicit_focal = st.sidebar.checkbox("Specify Explicit Focal Length (px)", value=False)
     focal_length_px: Optional[float] = None
@@ -218,6 +250,7 @@ def _render_sidebar() -> tuple[DashboardSettings, Optional[Path], Optional[_Uplo
     debounce_frames = st.sidebar.slider("Debounce Frames", 1, 10, 3, 1)
     cooldown_sec = st.sidebar.slider("Event Cooldown (s)", 0.5, 15.0, 4.0, 0.5)
     limit_frames = st.sidebar.number_input("Max Frames (0 = full video)", min_value=0, max_value=100000, value=0, step=50)
+    export_annotated_video = st.sidebar.checkbox("Export Annotated Video (.mp4)", value=False)
 
     settings = DashboardSettings(
         model_path=str(model_path),
@@ -239,8 +272,48 @@ def _render_sidebar() -> tuple[DashboardSettings, Optional[Path], Optional[_Uplo
         debounce_frames=int(debounce_frames),
         cooldown_sec=float(cooldown_sec),
         max_frames=int(limit_frames) if int(limit_frames) > 0 else None,
+        distance_method=DistanceMethod(distance_method_str),
+        depth_model_id=str(depth_model_id),
+        depth_core_crop_ratio=float(depth_core_crop_ratio),
+        depth_stride=int(depth_stride),
+        export_annotated_video=bool(export_annotated_video),
     )
     return settings, selected_sample, uploaded_file
+
+
+def _render_exported_video_download(
+    videos_dir: Path,
+    exported_video_path: Optional[Union[str, Path]] = None,
+) -> None:
+    """Render a download button for a verified exported MP4 strictly inside `videos_dir`."""
+    session_state = getattr(st, "session_state", None)
+    candidate: Optional[Union[str, Path]] = exported_video_path
+    if candidate is None and session_state is not None:
+        raw_state_val = session_state.get(_LAST_EXPORTED_VIDEO_KEY)
+        if isinstance(raw_state_val, (str, Path)):
+            candidate = raw_state_val
+
+    safe_video = resolve_safe_export_video(candidate, videos_dir)
+    if safe_video is None:
+        return
+
+    download_fn = getattr(st, "download_button", None)
+    if not callable(download_fn):
+        return
+    try:
+        video_bytes = safe_video.read_bytes()
+    except OSError:
+        st.warning(f"Exported video unreadable on disk: {safe_video.name}")
+        return
+    if not video_bytes:
+        return
+
+    download_fn(
+        label="Download Annotated Video (.mp4)",
+        data=video_bytes,
+        file_name=safe_video.name,
+        mime="video/mp4",
+    )
 
 
 def _render_live_tab(
@@ -248,6 +321,7 @@ def _render_live_tab(
     selected_sample: Optional[Path],
     uploaded_file: Optional[_UploadedFileLike],
     store: AlertEventStore,
+    videos_dir: Path = DEFAULT_VIDEOS_DIR,
 ) -> None:
     start_clicked = st.button("Start Highway Analysis", type="primary")
     frame_placeholder = st.empty()
@@ -264,6 +338,7 @@ def _render_live_tab(
 
     if not start_clicked:
         st.info("Select or upload a highway dashcam video in the sidebar, then click **Start Highway Analysis**.")
+        _render_exported_video_download(videos_dir)
         return
 
     if uploaded_file is None and selected_sample is None:
@@ -276,14 +351,22 @@ def _render_live_tab(
         st.error(f"Invalid configuration: {exc}")
         return
 
+    session_state = getattr(st, "session_state", None)
+    if session_state is not None and hasattr(session_state, "pop"):
+        session_state.pop(_LAST_EXPORTED_VIDEO_KEY, None)
+
     session_id = create_session_id("hw")
     recent_telemetry: deque[FrameTelemetryPoint] = deque(maxlen=LIVE_CHART_WINDOW)
     total_frames = 0
     saved_count = 0
     last_point: Optional[FrameTelemetryPoint] = None
     last_chart_frame = 0
+    export_path: Optional[Path] = None
 
     try:
+        if settings.export_annotated_video:
+            export_path = build_export_video_path(session_id, videos_dir=videos_dir)
+
         with tempfile.TemporaryDirectory(prefix="highwayguard_upload_") as tmp_dir:
             if uploaded_file is not None:
                 video_name = uploaded_file.name
@@ -302,6 +385,7 @@ def _render_live_tab(
                     session_id=session_id,
                     video_name=video_name,
                     max_frames=settings.max_frames,
+                    output_video_path=export_path,
                 )
             ) as frame_stream:
                 for result, annotated_bgr, saved_rec, point in frame_stream:
@@ -343,10 +427,24 @@ def _render_live_tab(
                     last_point,
                 )
 
-        st.success(
-            f"Completed session `{session_id}` — processed {total_frames} frames, "
-            f"logged {saved_count} alert event(s)."
+        verified_export = (
+            resolve_safe_export_video(export_path, videos_dir)
+            if export_path is not None
+            else None
         )
+        if verified_export is not None:
+            if session_state is not None:
+                session_state[_LAST_EXPORTED_VIDEO_KEY] = str(verified_export)
+            st.success(
+                f"Completed session `{session_id}` — processed {total_frames} frames, "
+                f"logged {saved_count} alert event(s), exported `{verified_export.name}`."
+            )
+            _render_exported_video_download(videos_dir, exported_video_path=verified_export)
+        else:
+            st.success(
+                f"Completed session `{session_id}` — processed {total_frames} frames, "
+                f"logged {saved_count} alert event(s)."
+            )
     except (
         ConfigValidationError,
         VideoIOError,
@@ -467,6 +565,7 @@ def _render_history_tab(store: AlertEventStore) -> None:
 def render_dashboard(
     db_path: Path = DEFAULT_DB_PATH,
     snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR,
+    videos_dir: Path = DEFAULT_VIDEOS_DIR,
 ) -> None:
     """Main Streamlit Dashboard entry point."""
     st.set_page_config(
@@ -481,7 +580,7 @@ def render_dashboard(
         with AlertEventStore(db_path=db_path, snapshots_dir=snapshots_dir) as store:
             tab_live, tab_history = st.tabs(["Live Analysis & Telemetry", "Alert History & Export"])
             with tab_live:
-                _render_live_tab(settings, selected_sample, uploaded_file, store)
+                _render_live_tab(settings, selected_sample, uploaded_file, store, videos_dir=videos_dir)
             with tab_history:
                 _render_history_tab(store)
     except StorageError as exc:
