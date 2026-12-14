@@ -2,7 +2,7 @@
 
 Hệ thống giám sát an toàn giao thông và cảnh báo nguy cơ va chạm sớm trên đường cao tốc (**Forward Collision Warning — FCW**) từ camera hành trình chuyển động, thực hiện trong khuôn khổ học phần **Hệ thống Giao thông Thông minh (ITS)**.
 
-> Chi tiết đề cương dự án xem tại [proposal.md](./proposal.md).
+> Chi tiết đề cương dự án xem tại [proposal.md](./proposal.md) và đặc tả yêu cầu phần mềm (SRS) tại [docs/SRS.md](./docs/SRS.md).
 
 ## Tính năng chính
 - **Nhận diện & Theo dõi phương tiện:** Phát hiện các lớp `car`, `truck`, `bus`, `motorcycle` bằng `YOLO11s` kết hợp `BoT-SORT` (có Camera Motion Compensation chống rung lắc camera).
@@ -15,6 +15,8 @@ Hệ thống giám sát an toàn giao thông và cảnh báo nguy cơ va chạm 
 ## Cấu trúc thư mục
 ```text
 .
+├── docs/
+│   └── SRS.md                   # Đặc tả yêu cầu phần mềm (FR, NFR, Use Cases, Schema, RTM)
 ├── proposal.md                  # Đề cương chi tiết dự án
 ├── pyproject.toml               # Cấu hình gói Python & pytest
 ├── requirements.txt             # Danh sách thư viện phụ thuộc
