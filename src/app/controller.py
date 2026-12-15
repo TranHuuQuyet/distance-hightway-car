@@ -16,20 +16,30 @@ import uuid
 import numpy as np
 
 from src.core.config import (
+    DEFAULT_DEPTH_MODEL_ID,
+    METRIC_DEPTH_MODELS,
     AlertThresholds,
     CameraConfig,
     ConfigValidationError,
     PipelineConfig,
 )
+from src.core.depth import DepthAnythingDistanceEstimator
 from src.core.models import (
     AlertLevel,
     DetectorProtocol,
+    DistanceMethod,
     FrameAnalysisResult,
     PinholeMode,
     SmootherMode,
 )
 from src.core.pipeline import HighwayPipeline
-from src.core.video_io import VideoIOError, VideoReader, resize_frame
+from src.core.video_io import (
+    VideoIOError,
+    VideoReader,
+    VideoWriter,
+    resize_frame,
+    validate_output_video_path,
+)
 from src.storage.event_store import (
     AlertEventStore,
     StoredAlertRecord,
@@ -39,6 +49,7 @@ from src.storage.event_store import (
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[2]
 DEFAULT_MODELS_DIR: Path = REPO_ROOT / "models"
+DEFAULT_VIDEOS_DIR: Path = REPO_ROOT / "outputs" / "videos"
 ALLOWED_MODEL_NAMES: tuple[str, ...] = ("yolo11n.pt", "yolo11s.pt", "yolo11m.pt", "yolov8s.pt")
 SUPPORTED_VIDEO_EXTENSIONS: tuple[str, ...] = (".mp4", ".avi", ".mov", ".mkv")
 DEFAULT_MAX_TELEMETRY_POINTS: int = 1000
@@ -68,6 +79,11 @@ class DashboardSettings:
     debounce_frames: int = 3
     cooldown_sec: float = 4.0
     max_frames: Optional[int] = None
+    distance_method: DistanceMethod = DistanceMethod.PINHOLE
+    depth_model_id: str = DEFAULT_DEPTH_MODEL_ID
+    depth_core_crop_ratio: float = 0.50
+    depth_stride: int = 1
+    export_annotated_video: bool = False
 
 
 @dataclass(frozen=True)
@@ -97,6 +113,7 @@ class SessionRunResult:
     danger_frames: int
     saved_events: tuple[StoredAlertRecord, ...]
     telemetry: tuple[FrameTelemetryPoint, ...]
+    output_video_path: Optional[str] = None
 
 
 def _require_unit_ratio(value: object, name: str, *, allow_zero: bool = True) -> float:
@@ -288,7 +305,11 @@ def build_pipeline_config(
         debounce_frames=settings.debounce_frames,
         cooldown_sec=settings.cooldown_sec,
     )
-    return PipelineConfig(
+    if not isinstance(settings.export_annotated_video, bool):
+        raise ConfigValidationError(
+            f"export_annotated_video must be a bool, got {settings.export_annotated_video!r}."
+        )
+    config = PipelineConfig(
         model_path=safe_model_path,
         device=settings.device,
         conf_threshold=settings.conf_threshold,
@@ -297,7 +318,117 @@ def build_pipeline_config(
         smoother_mode=settings.smoother_mode,
         ema_alpha=settings.ema_alpha,
         alert_thresholds=thresholds,
+        distance_method=settings.distance_method,
+        depth_model_id=settings.depth_model_id,
+        depth_core_crop_ratio=settings.depth_core_crop_ratio,
+        depth_stride=settings.depth_stride,
     )
+    if (
+        config.distance_method == DistanceMethod.DEPTH_ANYTHING
+        and config.depth_model_id not in METRIC_DEPTH_MODELS
+    ):
+        raise ConfigValidationError(
+            f"Uncalibrated relative depth checkpoint '{config.depth_model_id}' cannot be used in "
+            f"live Dashboard inference. Select a metric checkpoint: {METRIC_DEPTH_MODELS}."
+        )
+    return config
+
+
+def build_export_video_path(
+    session_id: str,
+    videos_dir: Union[str, Path] = DEFAULT_VIDEOS_DIR,
+) -> Path:
+    """Build a verified, traversal-safe `.mp4` output path inside `videos_dir` for a session."""
+    safe_session = validate_session_id(session_id)
+    videos_root_raw = _validate_path_input(videos_dir, "videos_dir", error_cls=VideoIOError)
+    try:
+        root = videos_root_raw.resolve()
+    except (OSError, ValueError) as exc:
+        raise VideoIOError(f"Invalid videos_dir {videos_dir!r}: {exc}") from exc
+    if root.exists() and not root.is_dir():
+        raise VideoIOError(f"videos_dir points to a non-directory path: {root}")
+
+    raw_dest = root / f"{safe_session}_annotated.mp4"
+    if raw_dest.is_symlink():
+        raise VideoIOError(f"Export video destination must not be a symlink: {raw_dest}")
+    try:
+        dest = raw_dest.resolve()
+    except (OSError, ValueError) as exc:
+        raise VideoIOError(f"Invalid export video path {raw_dest!r}: {exc}") from exc
+    if not dest.is_relative_to(root) or dest == root:
+        raise VideoIOError("Resolved export video path escapes videos_dir.")
+    if dest.suffix.lower() != ".mp4":
+        raise VideoIOError(f"Resolved export video path must end with '.mp4', got {dest!r}.")
+    if dest.is_dir():
+        raise VideoIOError(f"Export video destination points to an existing directory: {dest}")
+    return dest
+
+
+def resolve_safe_export_video(
+    video_path: Optional[Union[str, Path]],
+    videos_dir: Union[str, Path],
+) -> Optional[Path]:
+    """Verify an exported `.mp4` exists, is non-empty, and stays strictly inside `videos_dir`."""
+    if video_path is None or not isinstance(video_path, (str, Path)):
+        return None
+    raw_video = str(video_path)
+    if not raw_video.strip() or "\x00" in raw_video:
+        return None
+    if ".." in Path(raw_video.replace("\\", "/")).parts:
+        return None
+    if not isinstance(videos_dir, (str, Path)):
+        return None
+    raw_dir = str(videos_dir)
+    if not raw_dir.strip() or "\x00" in raw_dir:
+        return None
+    try:
+        raw_candidate = Path(video_path)
+        if raw_candidate.is_symlink():
+            return None
+        allowed_root = Path(videos_dir).resolve()
+        if not allowed_root.is_dir():
+            return None
+        candidate = raw_candidate.resolve()
+        if not candidate.is_relative_to(allowed_root) or candidate == allowed_root:
+            return None
+        if candidate.suffix.lower() != ".mp4":
+            return None
+        if not candidate.is_file() or candidate.stat().st_size <= 0:
+            return None
+        return candidate
+    except (OSError, ValueError):
+        return None
+
+
+def _validate_output_video_arg(
+    input_path: Path,
+    output_video_path: Optional[Union[str, Path]],
+) -> Optional[Path]:
+    if output_video_path is None:
+        return None
+    out_path = _validate_path_input(output_video_path, "output_video_path", error_cls=VideoIOError)
+    if ".." in Path(str(out_path).replace("\\", "/")).parts:
+        raise VideoIOError(
+            f"Path traversal is not allowed in output_video_path: {output_video_path!r}."
+        )
+    if out_path.is_symlink():
+        raise VideoIOError(f"output_video_path must not be a symlink: {out_path}")
+    try:
+        resolved_out = out_path.resolve()
+    except (OSError, ValueError) as exc:
+        raise VideoIOError(f"Invalid output_video_path {output_video_path!r}: {exc}") from exc
+    if resolved_out.is_dir():
+        raise VideoIOError(f"output_video_path points to an existing directory: {resolved_out}")
+    if resolved_out.suffix.lower() != ".mp4":
+        raise VideoIOError(
+            f"output_video_path must use '.mp4' extension, got {resolved_out.suffix!r}."
+        )
+    try:
+        return validate_output_video_path(input_path, out_path)
+    except VideoIOError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise VideoIOError(f"Invalid output_video_path {output_video_path!r}: {exc}") from exc
 
 
 def discover_sample_videos(samples_dir: Union[str, Path]) -> list[Path]:
@@ -387,14 +518,30 @@ class DashboardSessionRunner:
         config: PipelineConfig,
         store: AlertEventStore,
         detector: Optional[DetectorProtocol] = None,
+        depth_estimator: Optional[DepthAnythingDistanceEstimator] = None,
     ) -> None:
         if not isinstance(config, PipelineConfig):
             raise ConfigValidationError("config must be a PipelineConfig instance.")
         if not isinstance(store, AlertEventStore):
             raise ValueError("store must be an AlertEventStore instance.")
+        if depth_estimator is not None and not isinstance(depth_estimator, DepthAnythingDistanceEstimator):
+            raise ConfigValidationError(
+                f"depth_estimator must be a DepthAnythingDistanceEstimator instance, got {depth_estimator!r}."
+            )
+        if (
+            config.distance_method == DistanceMethod.DEPTH_ANYTHING
+            and depth_estimator is None
+            and config.depth_model_id not in METRIC_DEPTH_MODELS
+        ):
+            raise ConfigValidationError(
+                f"Uncalibrated relative depth checkpoint '{config.depth_model_id}' cannot be used in "
+                f"DashboardSessionRunner without a calibrated depth_estimator. "
+                f"Select a metric checkpoint: {METRIC_DEPTH_MODELS}."
+            )
         self._config = config
         self._store = store
         self._detector = detector
+        self._depth_estimator = depth_estimator
 
     def _validate_run_inputs(
         self,
@@ -403,7 +550,8 @@ class DashboardSessionRunner:
         session_id: str,
         video_name: Optional[str],
         max_frames: Optional[int],
-    ) -> tuple[Path, str, str, Optional[int]]:
+        output_video_path: Optional[Union[str, Path]] = None,
+    ) -> tuple[Path, str, str, Optional[int], Optional[Path]]:
         self._store.ensure_open()
         safe_session = validate_session_id(session_id)
         safe_video_path = _validate_path_input(video_path, "video_path", error_cls=VideoIOError)
@@ -414,7 +562,8 @@ class DashboardSessionRunner:
             "max_frames",
             error_cls=ValueError,
         )
-        return safe_video_path, safe_session, safe_video_name, validated_max_frames
+        safe_output_path = _validate_output_video_arg(safe_video_path, output_video_path)
+        return safe_video_path, safe_session, safe_video_name, validated_max_frames, safe_output_path
 
     def iter_video(
         self,
@@ -423,16 +572,18 @@ class DashboardSessionRunner:
         session_id: str,
         video_name: Optional[str] = None,
         max_frames: Optional[int] = None,
+        output_video_path: Optional[Union[str, Path]] = None,
     ) -> Iterator[
         tuple[FrameAnalysisResult, np.ndarray, Optional[StoredAlertRecord], FrameTelemetryPoint]
     ]:
         """Validate session inputs upfront, then stream per-frame analysis, alerts, and telemetry."""
-        safe_video_path, safe_session, safe_video_name, validated_max_frames = (
+        safe_video_path, safe_session, safe_video_name, validated_max_frames, safe_output_path = (
             self._validate_run_inputs(
                 video_path,
                 session_id=session_id,
                 video_name=video_name,
                 max_frames=max_frames,
+                output_video_path=output_video_path,
             )
         )
         return self._iter_video_frames(
@@ -440,6 +591,7 @@ class DashboardSessionRunner:
             session_id=safe_session,
             video_name=safe_video_name,
             max_frames=validated_max_frames,
+            output_video_path=safe_output_path,
         )
 
     def _iter_video_frames(
@@ -450,62 +602,100 @@ class DashboardSessionRunner:
         video_name: str,
         max_frames: Optional[int],
         annotate_all_frames: bool = True,
+        output_video_path: Optional[Path] = None,
     ) -> Iterator[
         tuple[FrameAnalysisResult, np.ndarray, Optional[StoredAlertRecord], FrameTelemetryPoint]
     ]:
-        with VideoReader(video_path) as reader:
-            if self._detector is not None:
-                reset_fn = getattr(self._detector, "reset", None)
-                if callable(reset_fn):
-                    reset_fn()
+        writer_opened = False
+        frames_written = 0
+        failed = False
+        try:
+            with contextlib.ExitStack() as stack:
+                reader = stack.enter_context(VideoReader(video_path))
+                if self._detector is not None:
+                    reset_fn = getattr(self._detector, "reset", None)
+                    if callable(reset_fn):
+                        reset_fn()
 
-            # Fresh HighwayPipeline per session prevents cross-session smoother/alert leakage
-            pipeline = HighwayPipeline(config=self._config, detector=self._detector)
-
-            processed = 0
-            for frame_idx, timestamp_sec, frame_bgr in reader.frames():
-                if max_frames is not None and processed >= max_frames:
-                    break
-
-                resized = resize_frame(
-                    frame_bgr,
-                    target_width=self._config.target_width,
-                    target_height=self._config.target_height,
-                )
-                result = pipeline.process_frame(
-                    resized,
-                    frame_index=frame_idx,
-                    timestamp_sec=timestamp_sec,
-                )
-                annotated = (
-                    pipeline.annotate_frame(resized, result)
-                    if (annotate_all_frames or result.alert_event is not None)
-                    else resized
+                # Fresh HighwayPipeline per session prevents cross-session smoother/alert leakage,
+                # and initializing before VideoWriter avoids orphaned 0-frame MP4s on startup failure.
+                pipeline = HighwayPipeline(
+                    config=self._config,
+                    detector=self._detector,
+                    depth_estimator=self._depth_estimator,
                 )
 
-                saved_record: Optional[StoredAlertRecord] = None
-                if result.alert_event is not None:
-                    saved_record = self._store.save_event(
-                        session_id=session_id,
-                        video_name=video_name,
-                        event=result.alert_event,
-                        snapshot_bgr=annotated,
+                writer: Optional[VideoWriter] = None
+                if output_video_path is not None:
+                    writer = stack.enter_context(
+                        VideoWriter(
+                            output_video_path,
+                            width=self._config.target_width,
+                            height=self._config.target_height,
+                            fps=reader.fps,
+                        )
                     )
+                    writer_opened = True
 
-                kin = result.lead_kinematics
-                telemetry = FrameTelemetryPoint(
-                    frame_index=frame_idx,
-                    timestamp_sec=timestamp_sec,
-                    fps=result.fps,
-                    alert_level=kin.alert_level if kin is not None else AlertLevel.SAFE,
-                    smoothed_distance_m=kin.smoothed_distance_m if kin is not None else None,
-                    ttc_sec=kin.ttc_sec if kin is not None else None,
-                    left_count=result.density.left,
-                    center_count=result.density.center,
-                    right_count=result.density.right,
-                )
-                processed += 1
-                yield (result, annotated, saved_record, telemetry)
+                processed = 0
+                for frame_idx, timestamp_sec, frame_bgr in reader.frames():
+                    if max_frames is not None and processed >= max_frames:
+                        break
+
+                    resized = resize_frame(
+                        frame_bgr,
+                        target_width=self._config.target_width,
+                        target_height=self._config.target_height,
+                    )
+                    result = pipeline.process_frame(
+                        resized,
+                        frame_index=frame_idx,
+                        timestamp_sec=timestamp_sec,
+                    )
+                    annotated = (
+                        pipeline.annotate_frame(resized, result)
+                        if (annotate_all_frames or writer is not None or result.alert_event is not None)
+                        else resized
+                    )
+                    if writer is not None:
+                        writer.write(annotated)
+                        frames_written += 1
+
+                    saved_record: Optional[StoredAlertRecord] = None
+                    if result.alert_event is not None:
+                        saved_record = self._store.save_event(
+                            session_id=session_id,
+                            video_name=video_name,
+                            event=result.alert_event,
+                            snapshot_bgr=annotated,
+                        )
+
+                    kin = result.lead_kinematics
+                    telemetry = FrameTelemetryPoint(
+                        frame_index=frame_idx,
+                        timestamp_sec=timestamp_sec,
+                        fps=result.fps,
+                        alert_level=kin.alert_level if kin is not None else AlertLevel.SAFE,
+                        smoothed_distance_m=kin.smoothed_distance_m if kin is not None else None,
+                        ttc_sec=kin.ttc_sec if kin is not None else None,
+                        left_count=result.density.left,
+                        center_count=result.density.center,
+                        right_count=result.density.right,
+                    )
+                    processed += 1
+                    yield (result, annotated, saved_record, telemetry)
+        except Exception:
+            failed = True
+            raise
+        finally:
+            # Remove corrupt/empty MP4 after ExitStack releases VideoWriter;
+            # GeneratorExit from early closing() keeps valid partial frames intact.
+            if output_video_path is not None and writer_opened and (failed or frames_written == 0):
+                try:
+                    if output_video_path.is_file():
+                        output_video_path.unlink()
+                except OSError:
+                    pass
 
     def run_video(
         self,
@@ -515,6 +705,7 @@ class DashboardSessionRunner:
         video_name: Optional[str] = None,
         max_frames: Optional[int] = None,
         max_telemetry_points: int = DEFAULT_MAX_TELEMETRY_POINTS,
+        output_video_path: Optional[Union[str, Path]] = None,
     ) -> SessionRunResult:
         """Process an entire video session and return aggregate SessionRunResult with bounded telemetry."""
         validated_cap = _validate_positive_int(
@@ -523,12 +714,13 @@ class DashboardSessionRunner:
             error_cls=ValueError,
         )
 
-        safe_video_path, safe_session, safe_video_name, validated_max_frames = (
+        safe_video_path, safe_session, safe_video_name, validated_max_frames, safe_output_path = (
             self._validate_run_inputs(
                 video_path,
                 session_id=session_id,
                 video_name=video_name,
                 max_frames=max_frames,
+                output_video_path=output_video_path,
             )
         )
         start_time = time.perf_counter()
@@ -545,7 +737,8 @@ class DashboardSessionRunner:
                 session_id=safe_session,
                 video_name=safe_video_name,
                 max_frames=validated_max_frames,
-                annotate_all_frames=False,
+                annotate_all_frames=(safe_output_path is not None),
+                output_video_path=safe_output_path,
             )
         ) as frame_stream:
             for _result, _annotated, saved_record, point in frame_stream:
@@ -570,4 +763,5 @@ class DashboardSessionRunner:
             danger_frames=danger_frames,
             saved_events=tuple(saved_events),
             telemetry=tuple(telemetry_points),
+            output_video_path=str(safe_output_path) if safe_output_path is not None else None,
         )

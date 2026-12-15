@@ -20,6 +20,9 @@ ALLOWED_DEPTH_MODELS: tuple[str, ...] = (
     "depth-anything/Depth-Anything-V2-Small-hf",
     "depth-anything/Depth-Anything-V2-Metric-Outdoor-Base-hf",
 )
+METRIC_DEPTH_MODELS: tuple[str, ...] = tuple(
+    model_id for model_id in ALLOWED_DEPTH_MODELS if model_id not in RELATIVE_DEPTH_MODELS
+)
 
 DEFAULT_VEHICLE_DIMENSIONS: Mapping[VehicleClass, VehicleDimensions] = MappingProxyType(
     {

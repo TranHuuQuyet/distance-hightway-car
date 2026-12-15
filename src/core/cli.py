@@ -9,7 +9,15 @@ from typing import Optional, Sequence
 
 import cv2
 
-from src.core.config import VALID_DEVICES, ConfigValidationError, PipelineConfig
+from src.core.config import (
+    DEFAULT_DEPTH_MODEL_ID,
+    METRIC_DEPTH_MODELS,
+    VALID_DEVICES,
+    CameraConfig,
+    ConfigValidationError,
+    PipelineConfig,
+)
+from src.core.models import DistanceMethod, PinholeMode, SmootherMode
 from src.core.pipeline import HighwayPipeline
 from src.core.video_io import VideoIOError, VideoReader, validate_output_video_path
 
@@ -49,6 +57,47 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Detection confidence threshold in (0, 1] (default: 0.35).",
     )
     parser.add_argument(
+        "--pinhole-mode",
+        default=PinholeMode.HEIGHT.value,
+        type=lambda s: s.strip().lower(),
+        choices=tuple(m.value for m in PinholeMode),
+        help="Pinhole bounding-box dimension mode (default: height).",
+    )
+    parser.add_argument(
+        "--smoother",
+        default=SmootherMode.KALMAN.value,
+        type=lambda s: s.strip().lower(),
+        choices=tuple(m.value for m in SmootherMode),
+        help="Per-track distance smoother (default: kalman).",
+    )
+    parser.add_argument(
+        "--distance-method",
+        default=DistanceMethod.PINHOLE.value,
+        type=lambda s: s.strip().lower(),
+        choices=tuple(m.value for m in DistanceMethod),
+        help="Monocular distance estimation backend (default: pinhole).",
+    )
+    parser.add_argument(
+        "--depth-model",
+        default=DEFAULT_DEPTH_MODEL_ID,
+        help=(
+            "Allowlisted metric Depth Anything V2 HuggingFace checkpoint ID "
+            f"(used with --distance-method depth_anything; default: {DEFAULT_DEPTH_MODEL_ID})."
+        ),
+    )
+    parser.add_argument(
+        "--depth-crop-ratio",
+        type=float,
+        default=0.50,
+        help="Centered bbox core-crop ratio in (0, 1] for depth median extraction (default: 0.50).",
+    )
+    parser.add_argument(
+        "--depth-stride",
+        type=int,
+        default=1,
+        help="Run depth model every N frames and reuse cached depth map in between (default: 1).",
+    )
+    parser.add_argument(
         "--max-frames",
         type=int,
         default=None,
@@ -68,11 +117,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        camera = CameraConfig(pinhole_mode=PinholeMode(args.pinhole_mode))
+        distance_method = DistanceMethod(args.distance_method)
         config = PipelineConfig(
             model_path=args.model,
             device=args.device,
             conf_threshold=args.conf,
+            camera=camera,
+            smoother_mode=SmootherMode(args.smoother),
+            distance_method=distance_method,
+            depth_model_id=args.depth_model,
+            depth_core_crop_ratio=args.depth_crop_ratio,
+            depth_stride=args.depth_stride,
         )
+        if (
+            config.distance_method == DistanceMethod.DEPTH_ANYTHING
+            and config.depth_model_id not in METRIC_DEPTH_MODELS
+        ):
+            raise ConfigValidationError(
+                f"Uncalibrated relative depth checkpoint '{config.depth_model_id}' is not supported "
+                f"for live CLI video inference. Use a metric checkpoint: {METRIC_DEPTH_MODELS}."
+            )
         if args.max_frames is not None and args.max_frames <= 0:
             raise ValueError(f"--max-frames must be positive, got {args.max_frames}.")
 
