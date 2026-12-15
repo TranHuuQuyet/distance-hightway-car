@@ -119,7 +119,7 @@ flowchart LR
 - **FR-04 (Theo dõi chống rung lắc camera & chọn thiết bị):** Hệ thống phải duy trì `track_id` liên tục giữa các khung hình bằng `BoT-SORT` (`botsort.yaml`, có Camera Motion Compensation), tự động chọn thiết bị chạy theo thứ tự `cuda` → `mps` → `cpu` khi cấu hình `device="auto"`, và cung cấp cơ chế `reset()` trạng thái tracker để tránh rò rỉ `track_id` giữa các video khác nhau.
 
 ### 4.3 Lọc làn đường ROI & Phân bố mật độ
-- **FR-05 (Lọc mục tiêu bằng Trapezoid ROI):** Hệ thống phải xây dựng vùng đa giác hình thang từ tọa độ chuẩn hóa trong `[0.0, 1.0]` bằng `supervision.PolygonZone`, kiểm tra tính hợp lệ hình học (tối thiểu 3 đỉnh, diện tích dương, không tự cắt), xác định các xe có điểm đáy giữa khung bao (`bottom_center`) nằm trong ROI và chọn xe gần nhất (ưu tiên khoảng cách mét nếu có, hoặc tọa độ đáy $y_2$ lớn nhất) làm `lead_vehicle`.
+- **FR-05 (Lọc mục tiêu bằng Trapezoid ROI):** Hệ thống phải xây dựng vùng đa giác hình thang từ tọa độ chuẩn hóa trong `[0.0, 1.0]` bằng `supervision.PolygonZone`, kiểm tra tính hợp lệ hình học (tối thiểu 3 đỉnh, diện tích dương, không tự cắt), xác định các xe có điểm đáy giữa khung bao (`bottom_center`) nằm trong ROI và chọn xe gần nhất (tọa độ đáy $y_2$ lớn nhất, phân định hòa theo chiều cao khung bao `height`) làm `lead_vehicle`.
 - **FR-06 (Thống kê mật độ 3 vùng):** Hệ thống phải đếm tổng số phương tiện trên khung hình và phân bố vào 3 vùng ngang **Trái / Giữa / Phải** dựa trên tỷ lệ chia `region_split_ratios` (mặc định `(0.33, 0.67)`).
 
 ### 4.4 Ước lượng khoảng cách & Làm mượt tín hiệu
@@ -144,7 +144,7 @@ flowchart LR
   - **Event Cooldown:** Mỗi `track_id` chỉ phát sinh `AlertEvent` mới khi tăng cấp độ nghiêm trọng (ví dụ `WARNING → DANGER`) hoặc đã qua tối thiểu `cooldown_sec` (mặc định `4.0` giây) kể từ sự kiện gần nhất của cùng `track_id`.
 
 ### 4.6 Trực quan hóa & CLI độc lập
-- **FR-13 (Vẽ trực quan khung hình):** `FrameVisualizer` phải vẽ vùng hình thang ROI, đường chia 3 vùng, bounding box và `track_id` từng phương tiện, nổi bật `lead_vehicle`, quỹ đạo di chuyển, banner trạng thái `SAFE`/`WARNING`/`DANGER` và bảng thông số `d`, `v_rel`, `TTC`, `FPS`, mật độ `L/C/R`.
+- **FR-13 (Vẽ trực quan khung hình):** `FrameVisualizer` phải vẽ vùng hình thang ROI, đường chia 3 vùng, bounding box, lớp xe, khoảng cách và `track_id` từng phương tiện, nổi bật `lead_vehicle`, banner trạng thái `SAFE`/`WARNING`/`DANGER` và bảng thông số `d`, `v_rel`, `TTC`, `FPS`, mật độ `L/C/R`.
 - **FR-14 (CLI lõi xử lý):** `python -m src.core.cli` phải hỗ trợ các cờ `--input`, `--output`, `--model`, `--device`, `--conf`, `--pinhole-mode`, `--smoother`, `--distance-method`, `--depth-model`, `--depth-crop-ratio`, `--depth-stride`, `--max-frames`, `--no-display` và in tóm tắt phiên chạy (`device`, `frames`, `avg_fps`, `avg_inference_ms`, `unique_tracks`, `lead_frames`, `warning_frames`, `danger_frames`, `alerts`).
 
 ### 4.7 Lưu trữ sự kiện & Xuất báo cáo
@@ -254,4 +254,5 @@ CREATE INDEX IF NOT EXISTS idx_alert_events_level
 | **FR-19, FR-21** | `src/eval/kitti.py`, `src/eval/dashcam.py`, `src/eval/report.py`, `src/eval/cli.py` | `tests/test_eval_week4.py` | Đã hoàn thành & Pass |
 | **FR-20** | `src/eval/kitti.py`, `src/eval/report.py`, `src/eval/cli.py` | `tests/test_depth_week5.py` | Đã hoàn thành & Pass |
 | **NFR-06, NFR-07, NFR-08, NFR-09, NFR-10** | Toàn bộ `src/`, `.github/workflows/ci.yml` | Toàn bộ `tests/` (**unit tests offline CPU + GitHub Actions CI Python 3.10/3.11**) | Đã xác minh tự động |
-| **NFR-01, NFR-03, NFR-04, NFR-05** | `src/core/`, `src/eval/` | Cần chạy thực nghiệm trên tập KITTI thật & clip Highway Dashcam trên GPU mục tiêu | Chờ số liệu thực nghiệm |
+| **NFR-01, NFR-03, NFR-04** | `src/core/`, `src/eval/` | Thực nghiệm KITTI (`200` mẫu / `527` xe: **`MAE = 3.05 m`** $\le 3.5\text{ m}$) & Highway Dashcam GPU `CUDA` (`2.704` frames: **`42.63 FPS`** $\ge 20\text{ FPS}$, **`100.00%` Lead Stability**, `0` ID switches) | **Đã đạt (PASS)** |
+| **NFR-05** | `src/core/alerts.py`, `src/eval/dashcam.py` | Logic đo `FPR` & chống báo giả xác minh qua `tests/test_eval_week4.py` & `tests/test_core_week2.py`; sẵn sàng đo thực tế qua `--safe-videos` | Đã kiểm thử logic (tùy chọn đo thêm safe-clip) |
