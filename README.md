@@ -4,7 +4,7 @@
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 [![CI](https://github.com/TranHuuQuyet/distance-hightway-car/actions/workflows/ci.yml/badge.svg)](https://github.com/TranHuuQuyet/distance-hightway-car/actions/workflows/ci.yml)
 
-Hệ thống giám sát an toàn giao thông và cảnh báo nguy cơ va chạm sớm trên đường cao tốc (**Forward Collision Warning — FCW**) từ camera hành trình chuyển động, thực hiện trong khuôn khổ học phần **Hệ thống Giao thông Thông minh (ITS)**.
+**Ứng dụng Thị giác Máy tính và Học sâu xây dựng Hệ thống Giám sát Giao thông và Cảnh báo Va chạm Sớm (FCW) trên Cao tốc từ Camera Hành trình** — thực hiện theo chủ đề *Traffic Surveillance* trong khuôn khổ học phần **Hệ thống Giao thông Thông minh (ITS)**.
 
 > Chi tiết đề cương dự án xem tại [proposal.md](./proposal.md) và đặc tả yêu cầu phần mềm (SRS) tại [docs/SRS.md](./docs/SRS.md).
 
@@ -21,6 +21,7 @@ Hệ thống giám sát an toàn giao thông và cảnh báo nguy cơ va chạm 
 .
 ├── .github/workflows/ci.yml     # CI tự động chạy pytest offline trên Python 3.10 & 3.11
 ├── docs/
+│   ├── images/                  # Ảnh minh họa kết quả chạy thực tế trên cao tốc
 │   └── SRS.md                   # Đặc tả yêu cầu phần mềm (FR, NFR, Use Cases, Schema, RTM)
 ├── LICENSE                      # Giấy phép MIT
 ├── proposal.md                  # Đề cương chi tiết dự án
@@ -148,28 +149,55 @@ models/                          # (Tùy chọn) Đặt file trọng số .pt c�
 - **Video Highway Dashcam:** Chuẩn bị 3–5 đoạn dashcam đường cao tốc ban ngày (đường thoáng, phanh gấp, tạt đầu, đường đông) đặt vào `data/samples/`.
 
 ### 5. Chạy bộ kiểm thử tự động (Offline CPU)
+Toàn bộ **97 unit tests** (`tests/test_core_week1.py` → `tests/test_upgrades_week6.py`) chạy hoàn toàn offline trên CPU (không cần GPU, kết nối mạng hay tải trọng số):
 ```bash
 pytest tests/ -v
 ```
 
 ## Kết quả thực nghiệm & Demo
-*(Cập nhật bảng số liệu bên dưới từ các tệp `*_report.md` sau khi chạy benchmark trên GPU mục tiêu)*
 
-### Đánh giá sai số khoảng cách trên KITTI (`5–40 m`, LiDAR Ground Truth)
-| Phương pháp | Chế độ | MAE (m) | RMSE (m) | Median AE (m) | Độ trễ Depth (ms/frame) | Mục tiêu ($\le 3.5\text{ m}$) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| Pinhole `HEIGHT` | Oracle / Detector | *TBD* | *TBD* | *TBD* | `0.0` | *TBD* |
-| Pinhole `WIDTH` | Oracle / Detector | *TBD* | *TBD* | *TBD* | `0.0` | *TBD* |
-| Depth Anything V2 Small | Metric Outdoor | *TBD* | *TBD* | *TBD* | *TBD* | *TBD* |
+### 1. Đánh giá sai số khoảng cách trên KITTI (`200` mẫu / `527` phương tiện, tầm `5–40 m`, LiDAR Ground Truth)
+Kết quả thực nghiệm ở chế độ `oracle` (`python -m src.eval.cli kitti --dataset-dir data/kitti/training --mode oracle --max-samples 200`):
 
-### Benchmark hiệu năng trên video Highway Dashcam (`1280×720`)
-| Kịch bản | Thiết bị | Avg FPS (Mục tiêu $\ge 20$) | Lead Stability (Mục tiêu $\ge 90\%$) | ID Switches | FPR Safe Clip (Mục tiêu $< 5\%$) |
-| :--- | :--- | :---: | :---: | :---: | :---: |
-| Đường thoáng (`normal_highway.mp4`) | CUDA | *TBD* | *TBD* | *TBD* | *TBD* |
-| Phanh gấp (`hard_brake.mp4`) | CUDA | *TBD* | *TBD* | *TBD* | — |
-| Xe tạt đầu (`cut_in.mp4`) | CUDA | *TBD* | *TBD* | *TBD* | — |
+| Phương pháp | Matched / GT | Recall | MAE (m) | RMSE (m) | Median AE (m) | Bias (m) | Mục tiêu ($\le 3.50\text{ m}$) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Pinhole `HEIGHT` (mặc định)** | `527 / 527` | `100.0%` | **`3.05`** | `3.92` | `2.46` | `-2.95` | **PASS** |
+| **Pinhole `WIDTH`** | `527 / 527` | `100.0%` | `7.88` | `9.77` | `6.29` | `-7.80` | FAIL |
 
-- **Video demo & Ảnh giao diện:** *(Đính kèm link video demo 3–5 kịch bản và ảnh chụp màn hình Dashboard trong `docs/images/` trước khi nộp báo cáo cuối kỳ).*
+**Phân tích theo lớp phương tiện (`Pinhole HEIGHT`):**
+| Lớp phương tiện | Số lượng | MAE (m) | RMSE (m) | Median AE (m) | Bias (m) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `car` | `519` | `2.99` | `3.82` | `2.44` | `-2.91` |
+| `truck` | `8` | `7.13` | `7.95` | `6.16` | `-5.32` |
+
+> **Nhận xét định lượng:** Chế độ `Pinhole HEIGHT` giảm sai số `MAE` **61.3%** so với `WIDTH` (`3.05 m` so với `7.88 m`) và đạt mục tiêu đề cương ($\le 3.50\text{ m}$), khẳng định chiều cao khung bao ít bị biến dạng hơn chiều rộng khi phương tiện di chuyển lệch góc nhìn. Độ lệch âm nhẹ (`Bias = -2.95 m`) cho thấy mô hình có xu hướng ước lượng an toàn (bảo thủ) — phù hợp với bài toán cảnh báo sớm FCW.
+
+### 2. Benchmark hiệu năng trên video Highway Dashcam (`1280×720`, GPU `CUDA`)
+Kết quả chạy thực tế `python -m src.eval.cli dashcam` trên 2 clip kịch bản nguy hiểm thực tế (`2.704` khung hình):
+- **Overall Average FPS:** **`42.63 FPS`** (mục tiêu $\ge 20\text{ FPS}$ — **PASS**)
+- **Overall Lead Track Stability:** **`100.00%`** (`0 ID Switches` trên `982` lead frames, mục tiêu $\ge 90\%$ — **PASS**)
+
+| Kịch bản | Thiết bị | Frames | Avg FPS | Infer (ms) | Lead Frames | ID Switches | Lead Stability | Danger Frames | Min Dist (m) | Min TTC (s) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `demo` | `cuda` | `1500` | `42.10` | `18.64` | `223` | `0` | `100.00%` | `165` | `2.77` | `0.95` |
+| `demo2` | `cuda` | `1204` | `43.32` | `18.28` | `759` | `0` | `100.00%` | `254` | `2.70` | `2.18` |
+
+*(Ghi chú: 2 clip trên đều thuộc nhóm tình huống có nguy cơ va chạm thực tế; khi cần đo thêm `False Positive Rate` trên clip lái xe bình thường, truyền thêm cờ `--safe-videos <clip_an_toan.mp4>`.)*
+
+- **Thư mục Video Demo đầy đủ (Google Drive):** [Xem bộ video demo HighwayGuard AI](https://drive.google.com/drive/folders/1XFgELMmeIXPkreVTIpJUizA0rFpeZT9d?usp=sharing)
+
+### 3. Minh họa giao diện Web Dashboard & kết quả chạy thực tế
+
+**Giao diện Web Dashboard Streamlit (cao tốc Việt Nam — `30.5 FPS` live, `DANGER`, biểu đồ `Distance / TTC` & mật độ 3 vùng):**
+
+![HighwayGuard AI — Streamlit Web Dashboard](docs/images/demo_streamlit_dashboard.jpg)
+
+**Khung hình cảnh báo trực tiếp trên các kịch bản Highway Dashcam:**
+
+| Tình huống `DANGER` — Xe tạt đầu / bám cực sát (`36.9 FPS`) | Tình huống `WARNING` — Tiếp cận nhanh xe tải (`25.2 FPS`) |
+| :---: | :---: |
+| ![HighwayGuard AI — DANGER Cut-In](docs/images/demo_danger_cut_in.jpg) | ![HighwayGuard AI — WARNING Truck Approach](docs/images/demo_warning_truck_approach.jpg) |
+| `Lead #98 DANGER \| d=3.4m \| v=+0.2m/s \| TTC=INF` *(kích hoạt nhờ điều kiện `OR` khi bám quá sát dù `v_rel` nhỏ)* | `Lead #77 WARNING \| d=7.2m \| v=+6.9m/s \| TTC=1.0s` *(tiếp cận nhanh xe tải trong Trapezoid ROI, đang leo thang cảnh báo qua Debounce)* |
 
 ## Giấy phép & Giới hạn hệ thống
 - Phát hành theo giấy phép **MIT** — xem chi tiết tại [LICENSE](./LICENSE).
